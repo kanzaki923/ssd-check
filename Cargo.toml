@@ -1,0 +1,46 @@
+[package]
+name = "ssd-check"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "SSDのフォルダ容量をMFTから高速に可視化する、読み取り専用ツール"
+
+[dependencies]
+# 機能は最小限(OpenGL描画のみ)。フォントはWindows付属のものを実行時に読む
+eframe = { version = "=0.33.3", default-features = false, features = ["glow"] }
+# 画像の保存用。eframeがもともと使っているものと同じ版なので、クレートは増えない
+png = "=0.18.1"
+
+[dependencies.windows-sys]
+version = "=0.61.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# glutinの予備の仕組みが、exeと同じ場所のDLLを読まないようにする(理由は中のコメントに)
+[patch.crates-io]
+libloading = { path = "vendor/libloading" }
+
+[profile.release]
+strip = true
+panic = "unwind"

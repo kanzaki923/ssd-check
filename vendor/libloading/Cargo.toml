@@ -1,0 +1,7 @@
+[package]
+name = "libloading"
+version = "0.8.9"
+edition = "2024"
+license = "MIT"
+description = "libloading の代用品。DLLを一切読み込まない"
+publish = false

@@ -1,0 +1,3 @@
+# VC++ランタイムを同梱して、exe単体で動くようにする
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
