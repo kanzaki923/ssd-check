@@ -1,4 +1,10 @@
-//! 画面。上にドライブ一覧、左に大きい順のツリー、右にツリーマップ。
+//! 画面。上の切り替えで、容量・フォルダ比較・重複さがしの3つを行き来する。
+//!
+//! 容量の画面はここにある。上にドライブ一覧、左に大きい順のツリー、右にツリーマップ。
+
+mod diff;
+mod dupes;
+mod sweep;
 
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
@@ -16,7 +22,8 @@ use eframe::egui::{
 
 use crate::fmt::{bytes, count, percent};
 use crate::hints::hint;
-use crate::cli::Target;
+use crate::cli::{Target, Tool};
+use crate::folder::tidy;
 use crate::render;
 use crate::report;
 use crate::scan::{self, Drive, Progress, ScanResult};
@@ -57,8 +64,34 @@ const FEW: usize = 8;
 /// 裏で動くスレッドから画面への連絡。
 enum Message {
     Scanned(usize, Arc<Progress>, Result<ScanResult, String>),
+    Diff(Arc<Progress>, diff::Event),
+    Dupes(Arc<Progress>, dupes::Event),
+    /// フォルダを選ぶ画面で選ばれた場所。
+    Picked(Slot, String),
     Notice(Notice),
 }
+
+/// どの機能の画面か。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Space,
+    Diff,
+    Dupes,
+}
+
+/// フォルダの入力欄。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slot {
+    Left,
+    Right,
+    Dupes,
+}
+
+/// 裏で動いている作業。中止を頼む相手と、始めた時刻。
+type Job = (Arc<Progress>, Instant);
+
+/// 画面下に出す説明。(左, 右, 右にマウスを載せたとき)
+type Status = (String, String, Option<String>);
 
 /// 画面下に数秒だけ出すお知らせ。
 struct Notice {
@@ -123,11 +156,22 @@ enum Action {
     More(u32),
     Explorer(u32),
     CopyPath(u32),
-    ExportImage(To),
-    ExportText(To),
+    Compare(u32),
+    FindDupes(u32),
+}
+
+enum Export {
+    Image(To),
+    Text(To),
 }
 
 pub struct App {
+    mode: Mode,
+    diff: diff::Panel,
+    dupes: dupes::Panel,
+    /// SSDを自動で調べ始めたか。容量の画面を開くまでは調べない。
+    begun: bool,
+    drops: Option<Receiver<win::Dropped>>,
     tabs: Vec<Tab>,
     current: usize,
     depth: u8,
@@ -145,23 +189,44 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, elevated: bool, start: Option<Target>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        elevated: bool,
+        start: Option<Target>,
+        tool: Option<Tool>,
+        drops: Receiver<win::Dropped>,
+    ) -> Self {
         setup_style(&cc.egui_ctx);
         let mut app = Self::with_drives(scan::list_drives(), elevated);
-        if let Some(t) = &start {
-            match app.tabs.iter().position(|tab| tab.drive.letter == t.letter) {
-                Some(i) => app.current = i,
-                None => app.notice = Some(Notice::new(false, format!("{}: が見つかりません", t.letter))),
-            }
-        }
-        for i in 0..app.tabs.len() {
-            let asked = start.is_some() && i == app.current;
-            if app.tabs[i].drive.ssd == Some(true) || asked {
-                app.start_scan(i, &cc.egui_ctx);
-            }
-        }
+        app.drops = Some(drops);
         app.start = start;
+        app.begun = false;
+        match tool {
+            Some(Tool::Diff(left, right)) => app.open_diff(left, right, &cc.egui_ctx),
+            Some(Tool::Dupes(path)) => app.open_dupes(path, &cc.egui_ctx),
+            None => app.begin(&cc.egui_ctx),
+        }
         app
+    }
+
+    /// 容量の画面を初めて開いたときに、SSDを自動で調べ始める。
+    fn begin(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.begun, true) {
+            return;
+        }
+        let asked = self.start.as_ref().map(|t| t.letter);
+        if let Some(letter) = asked {
+            match self.tabs.iter().position(|tab| tab.drive.letter == letter) {
+                Some(i) => self.current = i,
+                None => self.notice = Some(Notice::new(false, format!("{letter}: が見つかりません"))),
+            }
+        }
+        for i in 0..self.tabs.len() {
+            let drive = &self.tabs[i].drive;
+            if drive.ssd == Some(true) || asked == Some(drive.letter) {
+                self.start_scan(i, ctx);
+            }
+        }
     }
 
     fn with_drives(drives: Vec<Drive>, elevated: bool) -> Self {
@@ -176,7 +241,24 @@ impl App {
                 view: View::default(),
             })
             .collect();
-        Self { tabs, current: 0, depth: 5, elevated, tx, rx, notice: None, shot: None, copying: None, start: None, still: false }
+        Self {
+            mode: Mode::Space,
+            diff: Default::default(),
+            dupes: Default::default(),
+            begun: true,
+            drops: None,
+            tabs,
+            current: 0,
+            depth: 5,
+            elevated,
+            tx,
+            rx,
+            notice: None,
+            shot: None,
+            copying: None,
+            start: None,
+            still: false,
+        }
     }
 
     fn start_scan(&mut self, i: usize, ctx: &egui::Context) {
@@ -205,12 +287,141 @@ impl App {
         }
     }
 
-    fn receive(&mut self) {
+    /// Escや「キャンセル」で、いま見ている画面の作業をやめる。
+    fn cancel(&mut self) {
+        match self.mode {
+            Mode::Space => self.cancel_scan(),
+            Mode::Diff => self.diff.cancel(),
+            Mode::Dupes => self.dupes.cancel(),
+        }
+    }
+
+    fn open_diff(&mut self, left: String, right: String, ctx: &egui::Context) {
+        self.mode = Mode::Diff;
+        self.diff.set(&left, &right);
+        self.diff.start(&self.tx, ctx);
+    }
+
+    fn open_dupes(&mut self, path: String, ctx: &egui::Context) {
+        if self.dupes.asking() {
+            return;
+        }
+        self.mode = Mode::Dupes;
+        self.dupes.path = tidy(&path);
+        self.dupes.start(&self.tx, ctx);
+    }
+
+    /// フォルダを入力欄に入れる。必要なものがそろったら、すぐに始める。
+    fn fill(&mut self, slot: Slot, path: &str, ctx: &egui::Context) {
+        if self.dupes.asking() {
+            return;
+        }
+        let path = tidy(path);
+        match slot {
+            Slot::Left => self.diff.left = path,
+            Slot::Right => self.diff.right = path,
+            Slot::Dupes => return self.open_dupes(path, ctx),
+        }
+        self.mode = Mode::Diff;
+        if !self.diff.left.is_empty() && !self.diff.right.is_empty() {
+            self.diff.start(&self.tx, ctx);
+        }
+    }
+
+    /// フォルダを選ぶ画面を出す。待っている間も画面が固まらないよう、別スレッドで行う。
+    fn browse(&self, slot: Slot, ctx: &egui::Context) {
+        let (owner, tx, ctx) = (win::active_window(), self.tx.clone(), ctx.clone());
+        let title = match slot {
+            Slot::Left => "左のフォルダを選ぶ",
+            Slot::Right => "右のフォルダを選ぶ",
+            Slot::Dupes => "重複をさがすフォルダを選ぶ",
+        };
+        std::thread::spawn(move || {
+            if let Some(path) = win::pick_folder(owner, title) {
+                let _ = tx.send(Message::Picked(slot, path));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// 落とされたフォルダを、いまの画面と落とした位置に合わせて使う。
+    fn take_drops(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.drops.as_ref().and_then(|r| r.try_iter().last()) else { return };
+        if self.dupes.asking() {
+            return;
+        }
+        // ファイルを落とされたら、それが入っているフォルダのこととみなす
+        let folder = |p: &Path| if p.is_dir() { p } else { p.parent().unwrap_or(p) }.display().to_string();
+        let mut folders: Vec<String> = d.paths.iter().map(|p| folder(p)).collect();
+        folders.dedup();
+        match (&folders[..], self.mode) {
+            ([], _) => {}
+            ([one, rest @ ..], Mode::Dupes) => {
+                if !rest.is_empty() {
+                    self.notice = Some(Notice::new(false, "重複をさがせるのは1つずつなので、最初のフォルダを調べます".into()));
+                }
+                self.open_dupes(one.clone(), ctx);
+            }
+            ([a, b, ..], _) => self.open_diff(a.clone(), b.clone(), ctx),
+            ([one], Mode::Diff) => {
+                let middle = ctx.content_rect().center().x * ctx.pixels_per_point();
+                let slot = if (d.at[0] as f32) < middle { Slot::Left } else { Slot::Right };
+                self.fill(slot, one, ctx);
+            }
+            ([one], Mode::Space) => match Target::parse(one) {
+                Ok(t) => self.go_to(t, ctx),
+                Err(e) => self.notice = Some(Notice::new(false, e)),
+            },
+        }
+    }
+
+    /// 容量の画面で、その場所を開く。まだ調べていないドライブなら調べる。
+    fn go_to(&mut self, t: Target, ctx: &egui::Context) {
+        let Some(i) = self.tabs.iter().position(|tab| tab.drive.letter == t.letter) else {
+            self.notice = Some(Notice::new(false, format!("{}: は調べられません", t.letter)));
+            return;
+        };
+        self.current = i;
+        self.start = Some(t);
+        if self.tabs[i].result.is_some() {
+            self.show_start(i);
+        } else {
+            self.start_scan(i, ctx);
+        }
+    }
+
+    /// 起動時の引数などで頼まれた場所を、調べ終わったドライブの中で開く。
+    fn show_start(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let Some(res) = &tab.result else { return };
+        let Some(t) = self.start.take_if(|t| t.letter == tab.drive.letter) else { return };
+        match res.tree.find_typed(&t.folders) {
+            Some(n) => tab.view.show(&res.tree, n, self.depth),
+            None => {
+                let s = format!("{} が見つかりません", t.folders.join("\\"));
+                self.notice = Some(Notice::new(false, s));
+            }
+        }
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             let (i, r) = match message {
                 // 中止したあとに届いた結果は捨てる(同じドライブを調べ直していることもある)
                 Message::Scanned(_, p, _) if p.is_cancelled() => continue,
                 Message::Scanned(i, _, r) => (i, r),
+                Message::Diff(p, e) => {
+                    self.diff.receive(&p, e);
+                    continue;
+                }
+                Message::Dupes(p, e) => {
+                    self.dupes.receive(&p, e);
+                    continue;
+                }
+                Message::Picked(slot, path) => {
+                    self.fill(slot, &path, ctx);
+                    continue;
+                }
                 Message::Notice(n) => {
                     self.notice = Some(n);
                     continue;
@@ -224,16 +435,8 @@ impl App {
                         Some(old) => tab.view.carry_over(&old.tree, &new.tree),
                         None => View::fresh(&new.tree, self.depth),
                     };
-                    if let Some(t) = self.start.take_if(|t| t.letter == tab.drive.letter) {
-                        match new.tree.find_typed(&t.folders) {
-                            Some(n) => tab.view.show(&new.tree, n, self.depth),
-                            None => {
-                                let s = format!("{} が見つかりません", t.folders.join("\\"));
-                                self.notice = Some(Notice::new(false, s));
-                            }
-                        }
-                    }
                     tab.result = Some(new);
+                    self.show_start(i);
                 }
                 Err(e) => tab.error = Some(e),
             }
@@ -265,24 +468,55 @@ impl App {
                 let path = t.path(n);
                 self.copy_text("パス", path, ctx);
             }
-            Action::ExportImage(to) => {
+            Action::Explorer(n) => {
+                let (path, is_dir) = (t.path(n), t.node(n).is_dir());
+                self.explore(&path, is_dir);
+            }
+            Action::FindDupes(n) => {
+                let path = t.path(n);
+                self.open_dupes(path, ctx);
+            }
+            Action::Compare(n) => {
+                let path = t.path(n);
+                // 1つ目は左に入れて、もう1つ選んでもらう。そろっていたら、新しい比較を始める
+                if self.diff.left.is_empty() || !self.diff.right.is_empty() {
+                    self.diff.set(&path, "");
+                    self.notice = Some(Notice::new(true, format!("比較の左に入れました: {path}　続けて、右に入れるフォルダを選んでください")));
+                } else {
+                    self.fill(Slot::Right, &path, ctx);
+                }
+            }
+        }
+    }
+
+    fn explore(&mut self, path: &str, is_dir: bool) {
+        if let Err(e) = open_explorer(path, is_dir) {
+            self.notice = Some(Notice::new(false, e));
+        }
+    }
+
+    fn export(&mut self, e: Export, ctx: &egui::Context) {
+        let to = match e {
+            Export::Image(to) => {
                 self.notice = None;
                 self.shot = Some(Shot { to, wait: Some(2) });
+                return;
             }
-            Action::ExportText(to) => {
-                let s = report::summary(&tab.drive, res, v.focus, self.depth as usize);
-                // メモ帳などWindowsの作法に合わせた改行にする
-                let s = s.replace('\n', "\r\n");
-                match to {
-                    To::Clipboard => self.copy_text("テキスト", s, ctx),
-                    To::File => self.save(ctx, "テキスト", "txt", move || Ok(s.into_bytes())),
-                }
+            Export::Text(to) => to,
+        };
+        let s = match self.mode {
+            Mode::Space => {
+                let tab = &self.tabs[self.current];
+                tab.result.as_ref().map(|r| report::summary(&tab.drive, r, tab.view.focus, self.depth as usize))
             }
-            Action::Explorer(n) => {
-                if let Err(e) = open_explorer(&t.path(n), t.node(n).is_dir()) {
-                    self.notice = Some(Notice::new(false, e));
-                }
-            }
+            Mode::Diff => self.diff.text(),
+            Mode::Dupes => self.dupes.text(),
+        };
+        // メモ帳などWindowsの作法に合わせた改行にする
+        let Some(s) = s.map(|s| s.replace('\n', "\r\n")) else { return };
+        match to {
+            To::Clipboard => self.copy_text("テキスト", s, ctx),
+            To::File => self.save(ctx, "テキスト", "txt", move || Ok(s.into_bytes())),
         }
     }
 
@@ -308,19 +542,24 @@ impl App {
         ext: &'static str,
         content: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
     ) {
-        let tab = &self.tabs[self.current];
-        let stamp: String = tab
-            .result
-            .as_ref()
-            .map(|r| win::local_time(r.finished).replace(['/', ':'], "").replace(' ', "-"))
-            .unwrap_or_default();
-        let name = format!("SSDチェック_{}_{stamp}.{ext}", tab.drive.letter);
+        let (what_for, when) = match self.mode {
+            Mode::Space => {
+                let tab = &self.tabs[self.current];
+                (format!("SSDチェック_{}", tab.drive.letter), tab.result.as_ref().map_or(0, |r| r.finished))
+            }
+            Mode::Diff => ("フォルダ比較".into(), self.diff.finished()),
+            Mode::Dupes => ("重複さがし".into(), self.dupes.finished()),
+        };
+        let stamp = win::local_time(when).replace(['/', ':'], "").replace(' ', "-");
+        let name = format!("{what_for}_{stamp}.{ext}");
         let (owner, tx, ctx) = (win::active_window(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let title = format!("{what}を保存");
             let kind = if ext == "png" { "PNG画像" } else { "テキスト" };
             let Some(path) = win::save_dialog(owner, &title, &name, kind, ext) else { return };
-            let saved = content().and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+            // 保存先が途中でリンクにすり替えられても、普段の自分に書ける場所にしか書かない
+            let write = |b| win::limited::without_admin(|| std::fs::write(&path, b)).flatten().map_err(|e| e.to_string());
+            let saved = content().and_then(write);
             let _ = tx.send(Message::Notice(match saved {
                 Ok(()) => Notice::new(true, format!("保存しました: {}", path.display())),
                 Err(e) => Notice::new(false, format!("保存できませんでした: {e}")),
@@ -365,15 +604,33 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.key_pressed(Key::F5)) {
-            self.start_scan(self.current, ctx);
+        // 片づけの確認や結果を出している間は、閉じることだけができる
+        if self.dupes.asking() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.dupes.dismiss();
+            }
+            return;
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ctx) {
-            self.cancel_scan();
+        if ctx.input(|i| i.key_pressed(Key::F5)) {
+            match self.mode {
+                Mode::Space if self.tabs.is_empty() => {}
+                Mode::Space => self.start_scan(self.current, ctx),
+                Mode::Diff => self.diff.start(&self.tx, ctx),
+                Mode::Dupes => self.dupes.start(&self.tx, ctx),
+            }
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ctx) && !ctx.wants_keyboard_input() {
+            self.cancel();
         }
         // Tabキーでボタンなどを選んでいる間は、そちらの操作を優先する
         if ctx.wants_keyboard_input() {
             return;
+        }
+        match self.mode {
+            Mode::Space if self.tabs.is_empty() => return,
+            Mode::Space => {}
+            Mode::Diff => return self.diff.keyboard(ctx),
+            Mode::Dupes => return self.dupes.keyboard(ctx),
         }
         let tab = &mut self.tabs[self.current];
         let Some(res) = &tab.result else { return };
@@ -426,8 +683,29 @@ impl App {
         }
     }
 
+    /// いちばん上の、機能の切り替え。
+    fn mode_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (mode, name, about) in [
+                (Mode::Space, "容量", "どのフォルダが容量を使っているかを見る"),
+                (Mode::Diff, "フォルダ比較", "2つのフォルダの違うところを見つける"),
+                (Mode::Dupes, "重複さがし", "中身が同じファイルを見つける"),
+            ] {
+                let on = self.mode == mode;
+                let text = RichText::new(name).font(bold(14.0)).color(if on { INK } else { INK_DIM });
+                let fill = if on { SELECTED } else { Color32::TRANSPARENT };
+                let b = egui::Button::new(text).fill(fill).corner_radius(6.0).min_size(vec2(112.0, 28.0));
+                if ui.add(b).on_hover_text(about).clicked() {
+                    self.mode = mode;
+                }
+            }
+        });
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) -> Option<Action> {
         let mut action = None;
+        let mut export = None;
         let mut rescan = false;
         let mut cancel = false;
         let mut depth = self.depth;
@@ -468,21 +746,7 @@ impl App {
                         .on_hover_text("このドライブを読み直す (F5)")
                         .clicked();
                 }
-                ui.add_enabled_ui(tab.result.is_some(), |ui| {
-                    ui.menu_button("書き出し", |ui| {
-                        let mut item = |ui: &mut Ui, label: &str, a: Action| {
-                            if ui.button(label).clicked() {
-                                action = Some(a);
-                                ui.close();
-                            }
-                        };
-                        item(ui, "画像をコピー", Action::ExportImage(To::Clipboard));
-                        item(ui, "画像を保存…", Action::ExportImage(To::File));
-                        ui.separator();
-                        item(ui, "テキストをコピー", Action::ExportText(To::Clipboard));
-                        item(ui, "テキストを保存…", Action::ExportText(To::File));
-                    });
-                });
+                export = export_menu(ui, tab.result.is_some());
                 ui.add_space(8.0);
                 ui.add_enabled_ui(depth < MAX_DEPTH, |ui| {
                     depth += ui.button(" + ").on_hover_text("もっと深くまで表示").clicked() as u8;
@@ -500,6 +764,9 @@ impl App {
         if cancel {
             self.cancel_scan();
         }
+        if let Some(e) = export {
+            self.export(e, ui.ctx());
+        }
         if depth != self.depth {
             self.depth = depth;
             for tab in &mut self.tabs {
@@ -516,36 +783,39 @@ impl App {
         if self.notice.as_ref().is_some_and(|n| n.since.elapsed() > Duration::from_secs(6)) {
             self.notice = None;
         }
-        let tab = &self.tabs[self.current];
+        let (left, right, detail) = match self.mode {
+            Mode::Space => self.tabs.get(self.current).map(tab_status).unwrap_or_default(),
+            Mode::Diff => self.diff.status(),
+            Mode::Dupes => self.dupes.status(),
+        };
         ui.horizontal(|ui| {
             if let Some(n) = &self.notice {
                 let (mark, color) = if n.ok { ("✓", GOOD) } else { ("⚠", WARNING) };
                 ui.label(RichText::new(mark).font(bold(15.0)).color(color));
                 ui.add(egui::Label::new(RichText::new(&n.text).font(bold(13.5)).color(INK)).truncate());
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
-            } else if let Some(r) = &tab.result {
-                let t = &r.tree;
-                let path = t.path(tab.view.selected);
-                ui.add(egui::Label::new(RichText::new(path).color(INK)).truncate());
+            } else {
+                ui.add(egui::Label::new(RichText::new(left).color(INK)).truncate());
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let Some(r) = &tab.result else { return };
-                let how = if r.via_mft { "MFT直読み" } else { "フォルダ走査" };
-                let mut s = format!(
-                    "{how}・{}件・{:.1}秒",
-                    count(r.tree.len() as u64),
-                    r.elapsed.as_secs_f32()
-                );
-                if r.denied > 0 {
-                    s += &format!("・開けないフォルダ {}", count(r.denied as u64));
-                }
-                let l = ui.label(RichText::new(s).color(INK_DIM));
-                if let Some(why) = &r.fallback {
-                    l.on_hover_text(format!("{why}、フォルダを順に調べました"));
+                let l = ui.label(RichText::new(right).color(INK_DIM));
+                if let Some(why) = detail {
+                    l.on_hover_text(why);
                 }
             });
         });
     }
+}
+
+fn tab_status(tab: &Tab) -> Status {
+    let Some(r) = &tab.result else { return Default::default() };
+    let how = if r.via_mft { "MFT直読み" } else { "フォルダ走査" };
+    let mut s = format!("{how}・{}件・{:.1}秒", count(r.tree.len() as u64), r.elapsed.as_secs_f32());
+    if r.denied > 0 {
+        s += &format!("・開けないフォルダ {}", count(r.denied as u64));
+    }
+    let why = r.fallback.as_ref().map(|why| format!("{why}、フォルダを順に調べました"));
+    (r.tree.path(tab.view.selected), s, why)
 }
 
 impl eframe::App for App {
@@ -554,22 +824,79 @@ impl eframe::App for App {
     }
 }
 
+fn panel(fill: Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(12, 8))
+}
+
 impl App {
     fn draw(&mut self, ctx: &egui::Context) {
-        self.receive();
+        self.receive(ctx);
+        self.take_drops(ctx);
         self.check_copied();
         self.advance_shot(ctx);
-        if self.tabs.iter().any(|t| t.scanning.is_some()) {
+        if self.tabs.iter().any(|t| t.scanning.is_some()) || self.diff.busy() || self.dupes.busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        let panel = |fill| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(12, 8));
+        // 片づけの途中で閉じられそうになったら、いま移しているものが済むまで待ってもらう
+        if self.dupes.sweeping() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dupes.dismiss();
+        }
+        if self.dupes.asking() {
+            self.mode = Mode::Dupes;
+        }
+        self.keyboard(ctx);
+        if !self.still {
+            let frame = egui::Frame::new().fill(PLANE).inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 0 });
+            egui::TopBottomPanel::top("mode").frame(frame).show_separator_line(false).show(ctx, |ui| self.mode_bar(ui));
+        }
+        match self.mode {
+            Mode::Space => {
+                self.begin(ctx);
+                self.draw_space(ctx);
+            }
+            Mode::Diff | Mode::Dupes => {
+                egui::TopBottomPanel::bottom("status").frame(panel(PLANE)).show(ctx, |ui| self.status_bar(ui));
+                let command = match self.mode {
+                    Mode::Diff => self.diff.draw(ctx, self.still),
+                    _ => self.dupes.draw(ctx, self.still),
+                };
+                if let Some(c) = command {
+                    self.obey(c, ctx);
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    /// 比較や重複さがしの画面からの頼みごと。
+    fn obey(&mut self, c: PanelCommand, ctx: &egui::Context) {
+        match c {
+            PanelCommand::Start if self.mode == Mode::Diff => self.diff.start(&self.tx, ctx),
+            PanelCommand::Start => self.dupes.start(&self.tx, ctx),
+            PanelCommand::Verify => self.diff.verify(&self.tx, ctx),
+            PanelCommand::Cancel => self.cancel(),
+            PanelCommand::Browse(slot) => self.browse(slot, ctx),
+            PanelCommand::Explorer(path, is_dir) => self.explore(&path, is_dir),
+            PanelCommand::CopyPath(path) => self.copy_text("パス", path, ctx),
+            PanelCommand::Export(e) => self.export(e, ctx),
+            PanelCommand::Sweep(pairs) => self.dupes.sweep(pairs, &self.tx, ctx),
+            PanelCommand::OpenBin => {
+                if let Err(e) = Command::new(win::windows_dir().join("explorer.exe")).arg("shell:RecycleBinFolder").spawn() {
+                    self.notice = Some(Notice::new(false, format!("ごみ箱を開けませんでした: {e}")));
+                }
+            }
+            PanelCommand::Tell(good, s) => self.notice = Some(Notice::new(good, s)),
+        }
+    }
+
+    fn draw_space(&mut self, ctx: &egui::Context) {
         if self.tabs.is_empty() {
             egui::CentralPanel::default().frame(panel(PLANE)).show(ctx, |ui| {
                 ui.centered_and_justified(|ui| ui.label("ドライブが見つかりませんでした"));
             });
             return;
         }
-        self.keyboard(ctx);
 
         let mut action = None;
         egui::TopBottomPanel::top("top").frame(panel(PLANE)).show(ctx, |ui| {
@@ -835,6 +1162,120 @@ pub fn encode_png(image: &egui::ColorImage) -> Result<Vec<u8>, String> {
 
 // ---- 部品 ----
 
+/// 比較や重複さがしの画面から、アプリ全体への頼みごと。
+enum PanelCommand {
+    Start,
+    /// 同じとみなしたものを、中身まで確かめる。
+    Verify,
+    Cancel,
+    Browse(Slot),
+    Explorer(String, bool),
+    CopyPath(String),
+    Export(Export),
+    /// 確認が済んだので、重複をごみ箱へ移す。
+    Sweep(Vec<crate::remove::Pair>),
+    OpenBin,
+    /// 画面下に一言出す。よい知らせなら true。
+    Tell(bool, String),
+}
+
+fn export_menu(ui: &mut Ui, enabled: bool) -> Option<Export> {
+    let mut chosen = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button("書き出し", |ui| {
+            let mut item = |ui: &mut Ui, label: &str, e: Export| {
+                if ui.button(label).clicked() {
+                    chosen = Some(e);
+                    ui.close();
+                }
+            };
+            item(ui, "画像をコピー", Export::Image(To::Clipboard));
+            item(ui, "画像を保存…", Export::Image(To::File));
+            ui.separator();
+            item(ui, "テキストをコピー", Export::Text(To::Clipboard));
+            item(ui, "テキストを保存…", Export::Text(To::File));
+        });
+    });
+    chosen
+}
+
+/// フォルダの入力欄と「参照」。Enterで決定したか、参照を押したときに Some。
+fn path_field(ui: &mut Ui, slot: Slot, hint: &str, path: &mut String, width: f32) -> Option<PanelCommand> {
+    let mut command = None;
+    ui.allocate_ui_with_layout(vec2(width, 30.0), egui::Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui.add(egui::Button::new("参照…").min_size(vec2(0.0, 28.0))).on_hover_text("フォルダを選ぶ").clicked() {
+            command = Some(PanelCommand::Browse(slot));
+        }
+        let area = egui::Rect::from_min_size(ui.max_rect().min, vec2(ui.available_width(), 28.0));
+        let area = Align2::LEFT_CENTER.align_size_within_rect(area.size(), area.with_max_y(ui.max_rect().bottom()));
+        ui.painter().rect_filled(area, 4.0, SURFACE);
+        let edit = egui::TextEdit::singleline(path)
+            .hint_text(hint)
+            .frame(false)
+            .margin(egui::Margin::symmetric(8, 5))
+            .vertical_align(Align::Center)
+            .desired_width(area.width() - 16.0);
+        let r = ui.put(area, edit);
+        let edge = if r.has_focus() { ACCENT } else { TRACK };
+        ui.painter().rect_stroke(area, 4.0, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            command = Some(PanelCommand::Start);
+        }
+    });
+    command
+}
+
+/// 画面のまん中に、調べている最中の様子を出す。「キャンセル」が押されたら true。
+fn working(ui: &mut Ui, what: &str, job: &Job) -> bool {
+    let mut cancel = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.35);
+        ui.spinner();
+        ui.label(format!("{what}… {}・{:.1}秒", job.0.describe(), job.1.elapsed().as_secs_f32()));
+        ui.add_space(8.0);
+        cancel = ui.button("キャンセル").on_hover_text("やめる (Esc)").clicked();
+    });
+    cancel
+}
+
+/// 画面のまん中に、大きな一言と小さな説明を出す。
+fn message(ui: &mut Ui, mark: Option<(&str, Color32)>, title: &str, about: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.33);
+        if let Some((mark, color)) = mark {
+            ui.label(RichText::new(mark).font(bold(34.0)).color(color));
+        }
+        ui.label(RichText::new(title).font(bold(18.0)).color(INK));
+        ui.add_space(4.0);
+        ui.label(RichText::new(about).color(INK_DIM));
+        ui.add_space(8.0);
+    });
+}
+
+/// 開閉の三角。
+fn arrow(p: &Painter, m: Pos2, open: bool) {
+    let tri = if open {
+        vec![m + vec2(-4.0, -2.5), m + vec2(4.0, -2.5), m + vec2(0.0, 3.0)]
+    } else {
+        vec![m + vec2(-2.5, -4.0), m + vec2(3.0, 0.0), m + vec2(-2.5, 4.0)]
+    };
+    p.add(egui::Shape::convex_polygon(tri, INK_DIM, Stroke::NONE));
+}
+
+/// `ratio` だけ `to` に寄せた色。
+fn mix(from: Color32, to: Color32, ratio: f32) -> Color32 {
+    let c = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * ratio).round() as u8;
+    Color32::from_rgb(c(from.r(), to.r()), c(from.g(), to.g()), c(from.b(), to.b()))
+}
+
+/// 選んだ行が見えるところまでスクロールする位置。すでに見えていれば None。
+fn scroll_to(ui: &Ui, id: egui::Id, row: usize) -> Option<f32> {
+    let now: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let (y, h) = (row as f32 * ROW, ui.available_height());
+    (y < now || y + ROW > now + h).then(|| (y - h * 0.4).max(0.0))
+}
+
 fn body(size: f32) -> FontId {
     FontId::proportional(size)
 }
@@ -858,6 +1299,13 @@ fn text(p: &Painter, pos: Pos2, align: Align2, s: &str, font: FontId, color: Col
     r.width()
 }
 
+/// 場所と名前。狭いときは場所のほうを縮めて、名前を見せる。
+fn path_text(p: &Painter, pos: Pos2, folder: &str, name: &str, size: f32, max: f32) {
+    let width = p.layout_no_wrap(name.to_owned(), body(size), INK).size().x;
+    let w = text(p, pos, Align2::LEFT_CENTER, folder, body(size), INK_DIM, (max - width - 2.0).max(0.0));
+    text(p, pos + vec2(w, 0.0), Align2::LEFT_CENTER, name, body(size), INK, max - w);
+}
+
 fn drive_card(ui: &mut Ui, tab: &Tab, current: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(258.0, 74.0), Sense::click());
     let p = ui.painter();
@@ -866,7 +1314,7 @@ fn drive_card(ui: &mut Ui, tab: &Tab, current: bool) -> Response {
     let fill = if current { SELECTED } else if resp.hovered() { HOVER } else { SURFACE };
     p.rect_filled(rect, 6.0, fill);
     let edge = if current { ACCENT } else { HAIRLINE };
-    p.rect_stroke(rect, 6.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
 
     let r = rect.shrink2(vec2(12.0, 9.0));
     let ink = if ssd || current { INK } else { INK_DIM };
@@ -936,17 +1384,14 @@ fn tree_panel(ui: &mut Ui, t: &Tree, v: &mut View) -> Option<Action> {
     label(c.size, Align2::RIGHT_CENTER, "サイズ");
     label(c.files, Align2::RIGHT_CENTER, "ファイル数");
     label(c.date, Align2::RIGHT_CENTER, "最終更新");
-    p.hline(head.x_range(), head.bottom(), Stroke::new(1.0, HAIRLINE));
+    p.hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, HAIRLINE));
 
     let mut area = ScrollArea::vertical().auto_shrink(false).animated(false);
     if std::mem::take(&mut v.reveal) {
         let at = v.rows.iter().position(|r| r.node == v.selected && r.more.is_none());
         if let Some(at) = at {
-            let id = ui.make_persistent_id("tree-offset");
-            let now: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-            let (y, h) = (at as f32 * ROW, ui.available_height());
-            if y < now || y + ROW > now + h {
-                area = area.vertical_scroll_offset((y - h * 0.4).max(0.0));
+            if let Some(y) = scroll_to(ui, ui.make_persistent_id("tree-offset"), at) {
+                area = area.vertical_scroll_offset(y);
             }
         }
     }
@@ -995,13 +1440,7 @@ fn tree_row(
     let expandable = n.is_dir() && !t.children(row.node).is_empty();
     let open = v.open.contains(&row.node);
     if expandable {
-        let m = pos2(x + 6.0, cy);
-        let tri = if open {
-            vec![m + vec2(-4.0, -2.5), m + vec2(4.0, -2.5), m + vec2(0.0, 3.0)]
-        } else {
-            vec![m + vec2(-2.5, -4.0), m + vec2(3.0, 0.0), m + vec2(-2.5, 4.0)]
-        };
-        p.add(egui::Shape::convex_polygon(tri, INK_DIM, Stroke::NONE));
+        arrow(p, pos2(x + 6.0, cy), open);
     }
     icon(p, pos2(x + 22.0, cy), n.is_dir());
 
@@ -1076,6 +1515,17 @@ fn context_menu(resp: &Response, node: u32, is_dir: bool) -> Option<Action> {
             action = Some(Action::CopyPath(node));
             ui.close();
         }
+        if is_dir {
+            ui.separator();
+            if ui.button("この中の重複をさがす").clicked() {
+                action = Some(Action::FindDupes(node));
+                ui.close();
+            }
+            if ui.button("フォルダ比較に入れる").clicked() {
+                action = Some(Action::Compare(node));
+                ui.close();
+            }
+        }
     });
     action
 }
@@ -1120,10 +1570,10 @@ fn map_panel(ui: &mut Ui, t: &Tree, v: &mut View, depth: u8, capturing: bool, st
     let hit = |q: Pos2| v.map.iter().rev().find(|c| c.rect.contains(q));
     let hovered = resp.hover_pos().filter(|_| !capturing).and_then(hit);
     if let Some(c) = hovered {
-        p.rect_stroke(c.rect, 2.0, Stroke::new(1.0, INK), StrokeKind::Inside);
+        p.rect_stroke(c.rect, 2.0, Stroke::new(1.0_f32, INK), StrokeKind::Inside);
     }
     if let Some(c) = v.map.iter().find(|c| c.node == v.selected) {
-        p.rect_stroke(c.rect, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
+        p.rect_stroke(c.rect, 2.0, Stroke::new(2.0_f32, Color32::WHITE), StrokeKind::Outside);
     }
 
     let menu = context_menu(&resp, v.selected, t.node(v.selected).is_dir());
@@ -1258,6 +1708,7 @@ fn setup_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::tests::Temp;
     use crate::tree::{Batch, F_DIR, Raw};
     use eframe::egui::{Event, Modifiers, PointerButton, RawInput};
 
@@ -1375,6 +1826,17 @@ mod tests {
         /// 左のツリー(左半分)にある文字の位置。
         fn in_tree(&self, s: &str) -> Pos2 {
             self.find(s, |r| r.left() < 600.0 && r.top() > 130.0)
+        }
+        /// 裏の作業が終わるまで画面を進める。
+        fn settle(&mut self) {
+            let since = Instant::now();
+            while self.app.diff.busy() || self.app.dupes.busy() {
+                assert!(since.elapsed() < Duration::from_secs(20), "終わらない: {:?}", self.texts);
+                std::thread::sleep(Duration::from_millis(5));
+                self.frame(vec![]);
+            }
+            self.frame(vec![]);
+            self.frame(vec![]);
         }
         fn in_map(&self, s: &str) -> Pos2 {
             self.find(s, |r| r.left() > 660.0 && r.top() > 150.0)
@@ -1678,6 +2140,525 @@ mod tests {
         let (image, _) = snapshot(drives, 'C', r, root, 5, [1600, 900]);
         std::fs::create_dir_all("docs").unwrap();
         std::fs::write("docs/screenshot.png", encode_png(&image).unwrap()).unwrap();
+    }
+
+    fn sample_folders(name: &str) -> Temp {
+        let t = Temp::new(name);
+        const T: u64 = 1_790_000_000;
+        for side in ["左", "右"] {
+            for k in 1..=12 {
+                t.put_at(&format!("{side}/旅行/2025/IMG_{k}.jpg"), vec![k as u8; 3000 + k * 10], T + k as u64 * 60);
+            }
+        }
+        t.put_at("左/旅行/2026/夏/a.jpg", vec![1; 5000], T);
+        t.put_at("左/旅行/2026/夏/b.jpg", vec![2; 6000], T);
+        t.put_at("右/メモ.txt", "あたらしいメモ", T);
+        t.put_at("左/予定.txt", "9時", T);
+        t.put_at("右/予定.txt", "10時", T + 90_000);
+        t.put_at("左/資料.pdf", vec![9; 4000], T + 7);
+        t.put_at("右/仕事/資料.pdf", vec![9; 4000], T + 7);
+        t
+    }
+
+    #[test]
+    fn compares_two_folders() {
+        let t = sample_folders("ui-diff");
+        let mut b = Bench::new();
+        let tab = b.find("フォルダ比較", |_| true);
+        b.click(tab, PointerButton::Primary, 1);
+        assert!(b.shows("2つのフォルダを選ぶと"));
+        // 引用符つきで貼り付けて、片方ずつ入れる。そろったら自動で始まる
+        let ctx = b.ctx.clone();
+        b.app.fill(Slot::Left, &format!("\"{}\"", t.path("左")), &ctx);
+        assert!(!b.app.diff.busy());
+        b.app.fill(Slot::Right, &t.path("右"), &ctx);
+        b.settle();
+        for s in ["左だけ 2（", "右だけ 1（", "中身が違う 1", "移動・改名 1", "同じ 12", r"仕事\資料.pdf にあります", "移動先", "新しい"] {
+            assert!(b.shows(s), "{s}: {:?}", b.texts);
+        }
+        assert!(b.shows("2026") && !b.shows("a.jpg"), "片側だけのフォルダは閉じておく");
+        assert!(!b.shows("IMG_1.jpg"), "同じものは出さない");
+
+        // 開く、種類で絞る、同じものも出す
+        let row = b.find("2026", |r| r.left() < 600.0);
+        b.click(row, PointerButton::Primary, 1);
+        b.key(Key::ArrowRight);
+        b.key(Key::ArrowDown);
+        b.key(Key::ArrowRight);
+        assert!(b.shows("a.jpg"));
+        let at = b.texts.iter().find(|x| x.0.starts_with("左だけ 2")).unwrap().1.center();
+        b.click(at, PointerButton::Primary, 1);
+        assert!(!b.texts.iter().any(|t| t.0 == "2026") && b.shows("予定.txt"));
+        let at = b.find("同じ 12", |_| true);
+        b.click(at, PointerButton::Primary, 1);
+        let row = b.find("2025", |r| r.left() < 600.0);
+        b.click(row, PointerButton::Primary, 2);
+        let y = |b: &Bench, s: &str| b.find(s, |r| r.left() < 600.0).y;
+        assert!(y(&b, "IMG_2.jpg") < y(&b, "IMG_10.jpg"), "数の順に並ぶ");
+
+        // 右クリックから、移動した先へ飛ぶ
+        let row = b.find("資料.pdf", |r| r.left() < 600.0);
+        b.click(row, PointerButton::Secondary, 1);
+        b.frame(vec![]);
+        let item = b.find("移動の相手を見る", |_| true);
+        b.click(item, PointerButton::Primary, 1);
+        assert_eq!(b.app.diff.status().0, r"仕事\資料.pdf");
+        assert!(b.app.diff.text().unwrap().contains("■ 中身が違う  1件\n  予定.txt"));
+    }
+
+    #[test]
+    fn says_when_folders_are_identical() {
+        let t = Temp::new("ui-same");
+        for side in ["a", "b"] {
+            t.put_at(&format!("{side}/x.txt"), if side == "a" { "1234" } else { "5678" }, 1_790_000_000);
+        }
+        let mut b = Bench::new();
+        let ctx = b.ctx.clone();
+        b.app.open_diff(t.path("a"), t.path("b"), &ctx);
+        b.settle();
+        assert!(b.shows("左と右は同じです"), "{:?}", b.texts);
+        // 中身まで確かめると、違いが分かる
+        let at = b.find("中身も全部確かめる", |r| r.top() > 200.0);
+        b.click(at, PointerButton::Primary, 1);
+        b.settle();
+        assert!(b.shows("中身が違う 1") && b.shows("x.txt"), "{:?}", b.texts);
+
+        b.app.open_diff(t.path("a"), t.path("a"), &ctx);
+        b.settle();
+        assert!(b.shows("左と右が同じフォルダです"));
+        b.app.open_diff(t.path("a"), t.path("none"), &ctx);
+        b.settle();
+        assert!(b.shows("見つかりません"));
+    }
+
+    #[test]
+    fn finds_duplicates_on_screen() {
+        let t = Temp::new("ui-dupes");
+        for k in 0..12 {
+            t.put(&format!("many/{k}.txt"), "たくさんある");
+        }
+        for top in ["写真", "写真 - コピー"] {
+            t.put(&format!("{top}/a.jpg"), vec![1; 90_000]);
+            t.put(&format!("{top}/b.jpg"), vec![2; 80_000]);
+        }
+        let mut b = Bench::new();
+        let ctx = b.ctx.clone();
+        b.app.open_dupes(t.path(""), &ctx);
+        b.settle();
+        for s in ["フォルダごと同じ・2ファイル", "よけいに", "余分 166 KB", "12個", "他 7個を表示…"] {
+            assert!(b.shows(s), "{s}: {:?}", b.texts);
+        }
+        let more = b.find("他 7個を表示…", |_| true);
+        b.click(more, PointerButton::Primary, 1);
+        assert!(!b.shows("他 7個") && b.shows("11.txt"));
+        b.key(Key::ArrowDown);
+        assert!(b.app.dupes.status().0.ends_with("写真"), "見出しは飛ばす");
+        let row = b.find("写真 - コピー", |_| true);
+        b.click(row, PointerButton::Secondary, 1);
+        b.frame(vec![]);
+        let item = b.find("パスをコピー", |_| true);
+        b.click(item, PointerButton::Primary, 1);
+        assert_eq!(b.copied, Some(t.path("写真 - コピー")));
+
+        b.app.open_dupes(t.path("写真"), &ctx);
+        b.settle();
+        assert!(b.shows("重複はありません"));
+    }
+
+    #[test]
+    fn dropped_and_chosen_folders_go_to_the_right_place() {
+        let t = sample_folders("ui-drop");
+        let mut b = Bench::new();
+        let (tx, rx) = channel();
+        b.app.drops = Some(rx);
+        let drop = |b: &mut Bench, x: i32, paths: &[&str]| {
+            tx.send(win::Dropped { paths: paths.iter().map(|p| t.path(p).into()).collect(), at: [x, 400] }).unwrap();
+            b.frame(vec![]);
+        };
+        drop(&mut b, 10, &["左", "右"]);
+        assert!(b.app.mode == Mode::Diff && b.app.diff.busy(), "2つ同時なら、そのまま比較");
+        b.settle();
+        // 1つなら落とした側だけ入れ替わる。ファイルなら、それが入っているフォルダ
+        drop(&mut b, 1300, &["右/仕事/資料.pdf"]);
+        assert_eq!((b.app.diff.left.clone(), b.app.diff.right.clone()), (t.path("左"), t.path(r"右\仕事")));
+        b.settle();
+        b.app.mode = Mode::Dupes;
+        drop(&mut b, 10, &["左"]);
+        assert_eq!(b.app.dupes.path, t.path("左"));
+        b.settle();
+
+        // 容量の画面の右クリックからは、1つ目が左、2つ目で比較が始まる
+        b.app.mode = Mode::Space;
+        b.app.diff.set("", "");
+        b.frame(vec![]);
+        let node = b.app.tabs[0].result.as_ref().unwrap().tree.find_typed(&["Users".into()]).unwrap();
+        let ctx = b.ctx.clone();
+        b.app.apply(Action::Compare(node), &ctx);
+        assert!(b.app.mode == Mode::Space && b.app.diff.left == r"X:\Users");
+        b.app.apply(Action::Compare(node), &ctx);
+        assert!(b.app.mode == Mode::Diff && b.app.diff.right == r"X:\Users");
+        b.settle();
+        b.app.mode = Mode::Space;
+        b.app.apply(Action::FindDupes(node), &ctx);
+        assert!(b.app.mode == Mode::Dupes && b.app.dupes.path == r"X:\Users");
+        b.settle();
+        assert!(b.shows("見つかりません"));
+    }
+
+    #[test]
+    fn cancelling_keeps_what_was_found() {
+        let t = Temp::new("ui-cancel");
+        t.put("a", "same");
+        t.put("b", "same");
+        let mut b = Bench::new();
+        let ctx = b.ctx.clone();
+        b.app.open_dupes(t.path(""), &ctx);
+        b.key(Key::Escape);
+        assert!(!b.app.dupes.busy());
+        std::thread::sleep(Duration::from_millis(100));
+        b.frame(vec![]);
+        assert!(!b.app.dupes.busy(), "行き違いの結果で動き出さない");
+    }
+
+    /// 一時フォルダの中を消せる場所とみなし、本物のごみ箱は使わない。
+    fn play_safe(b: &mut Bench, t: &Temp) {
+        use crate::remove::tests::{FakeBin, rules};
+        let (r, d) = (t.0.clone(), t.0.clone());
+        b.app.dupes.gear.rules = Arc::new(move || Some(rules(&r)));
+        b.app.dupes.gear.bin = Arc::new(move || Box::new(FakeBin::new(&d)));
+    }
+
+    impl Bench {
+        /// `name` を含む行の、消す印の位置。
+        fn check(&self, name: &str) -> Pos2 {
+            pos2(6.0 + 34.0, self.find(name, |r| (45.0..700.0).contains(&r.left())).y)
+        }
+        fn press(&mut self, s: &str) {
+            let at = self.find(s, |_| true);
+            self.click(at, PointerButton::Primary, 1);
+        }
+    }
+
+    #[test]
+    fn clears_duplicates_after_asking() {
+        let t = Temp::new("ui-sweep");
+        t.put("ビデオ/沖縄.mp4", vec![1; 500_000]);
+        std::thread::sleep(Duration::from_millis(1100));
+        t.put("ダウンロード/沖縄.mp4", vec![1; 500_000]);
+        t.put("デスクトップ/沖縄 (1).mp4", vec![1; 500_000]);
+        for top in ["写真", "写真 - コピー"] {
+            t.put(&format!("{top}/a.jpg"), vec![1; 90_000]);
+            t.put(&format!("{top}/b.jpg"), vec![2; 80_000]);
+        }
+        let there = |p: &str| t.0.join(p).exists();
+        let mut b = Bench::new();
+        play_safe(&mut b, &t);
+        let ctx = b.ctx.clone();
+        b.app.open_dupes(t.path(""), &ctx);
+        b.settle();
+        assert!(!b.shows("ごみ箱へ…") && !b.shows("残す"), "何もしていないうちは、印は1つもない");
+
+        // いちばん古いものを残して印がつく。まだ何も消えない
+        b.press("1つ残して選ぶ");
+        assert!(b.shows("2ファイル・977 KB") && b.shows("まだ消えていません"), "{:?}", b.texts);
+        b.press("ごみ箱へ…");
+        assert!(b.shows("2ファイル（977 KB）をごみ箱へ移します"), "{:?}", b.texts);
+        // 出てすぐのクリックは効かない
+        b.press("ごみ箱へ移す");
+        assert!(!b.app.dupes.busy() && b.app.dupes.asking());
+        // 確認中は、ほかの操作を受けつけない
+        b.key(Key::F5);
+        b.app.open_dupes(t.path("写真"), &ctx);
+        b.app.fill(Slot::Left, &t.path("写真"), &ctx);
+        assert!(b.app.mode == Mode::Dupes && b.app.dupes.path == t.path("").trim_end_matches('\\') && !b.app.dupes.busy());
+        b.key(Key::Enter);
+        b.key(Key::Space);
+        assert!(b.app.dupes.asking() && !b.app.dupes.busy(), "キーを押しただけでは始まらない");
+        b.press("やめる");
+        assert!(!b.app.dupes.asking() && there("ダウンロード/沖縄.mp4"));
+        b.press("ごみ箱へ…");
+        b.key(Key::Escape);
+        assert!(!b.app.dupes.asking());
+
+        b.press("ごみ箱へ…");
+        std::thread::sleep(Duration::from_millis(650));
+        b.press("ごみ箱へ移す");
+        b.settle();
+        assert!(b.shows("2ファイル（977 KB）をごみ箱へ移しました"), "{:?}", b.texts);
+        assert!(there("ビデオ/沖縄.mp4") && !there("ダウンロード/沖縄.mp4") && !there("デスクトップ/沖縄 (1).mp4"));
+        b.press("閉じる");
+        assert!(!b.shows("沖縄.mp4") && b.shows("余分 166 KB") && !b.shows("ごみ箱へ…"), "{:?}", b.texts);
+
+        // フォルダごと。名前の短いほうが残る
+        b.press("1つ残して選ぶ");
+        b.press("ごみ箱へ…");
+        std::thread::sleep(Duration::from_millis(650));
+        b.press("ごみ箱へ移す");
+        b.settle();
+        b.press("閉じる");
+        assert!(there("写真/a.jpg") && !there("写真 - コピー"));
+        assert!(b.shows("重複はありません"), "{:?}", b.texts);
+    }
+
+    #[test]
+    fn one_copy_can_never_be_marked() {
+        let t = Temp::new("ui-marks");
+        for p in ["1/a.txt", "2/bb.txt", "3/ccc.txt", ".git/0123456789", "アプリ/data.dll"] {
+            t.put(p, "same");
+        }
+        let mut b = Bench::new();
+        play_safe(&mut b, &t);
+        let ctx = b.ctx.clone();
+        b.app.open_dupes(t.path(""), &ctx);
+        b.settle();
+        // いちばん上に .git があるので、全体がプロジェクトの中。まとめて印はつけない
+        assert!(b.shows("プロジェクトの中"));
+        b.press("1つ残して選ぶ");
+        assert!(b.shows("1つずつ選んでください") && !b.shows("ごみ箱へ…"), "{:?}", b.texts);
+        for (name, said) in [("0123456789", "ツールが管理"), ("data.dll", "プログラムの部品")] {
+            b.click(b.check(name), PointerButton::Primary, 1);
+            assert!(!b.shows("ごみ箱へ…") && b.app.notice.as_ref().unwrap().text.contains(said), "{:?}", b.texts);
+        }
+        b.click(b.check("a.txt"), PointerButton::Primary, 1);
+        b.key(Key::ArrowDown);
+        b.key(Key::Space);
+        assert!(b.shows("2ファイル・8 B"), "{:?}", b.texts);
+        // 残り1つには、印をつけられない。消せない場所のものは、残す1つとして数えない
+        b.click(b.check("ccc.txt"), PointerButton::Primary, 1);
+        assert!(b.shows("2ファイル・8 B") && b.shows("1つは必ず残します"), "{:?}", b.texts);
+        b.press("ごみ箱へ…");
+        assert!(b.shows("場所のものが 2件"));
+        b.press("やめる");
+        b.press("印を全部外す");
+        assert!(!b.shows("ごみ箱へ…"));
+    }
+
+    #[test]
+    fn picking_leaves_programs_to_people() {
+        let t = Temp::new("ui-apps");
+        for app in ["道具/甲", "道具/乙"] {
+            t.put(&format!("{app}/ffmpeg.exe"), vec![1; 9000]);
+        }
+        for app in ["アプリ/丙", "アプリ/丁"] {
+            t.put(&format!("{app}/本体.dll"), app);
+            t.put(&format!("{app}/resources.dat"), vec![2; 5000]);
+        }
+        let mut b = Bench::new();
+        play_safe(&mut b, &t);
+        let ctx = b.ctx.clone();
+        b.app.open_dupes(t.path(""), &ctx);
+        b.settle();
+        assert!(b.shows("消せません: アプリの一部") && b.shows("プログラムのある場所"), "{:?}", b.texts);
+        b.press("1つ残して選ぶ");
+        assert!(b.shows("1つずつ選んでください") && !b.shows("ごみ箱へ…"), "{:?}", b.texts);
+        // DLLのそばのものは、1つずつでも選べない
+        b.click(b.check("resources.dat"), PointerButton::Primary, 1);
+        assert!(!b.shows("ごみ箱へ…"));
+        b.click(b.check("ffmpeg.exe"), PointerButton::Primary, 1);
+        assert!(b.shows("ごみ箱へ…"), "{:?}", b.texts);
+    }
+
+    #[test]
+    fn gathers_only_what_is_safe_to_clear() {
+        let t = Temp::new("ui-gather");
+        for (n, size) in [("大", 3_000_000), ("中", 2_000_000), ("小", 20_000)] {
+            for k in 0..3 {
+                t.put(&format!("写真{k}/{n}.jpg"), vec![size as u8 ^ 7; size]);
+            }
+        }
+        for n in ["x", "y"] {
+            t.put(&format!("単独/{n}.mp4"), vec![9; 1_200_000]);
+            t.put(&format!("小物/{n}.txt"), vec![8; 900_000]);
+            t.put(&format!("控え{n}/backup/z.zip"), vec![6; 1_900_000]);
+        }
+        // 食い違うまとまり、アプリの中、プロジェクトの中
+        for top in ["甲", "乙", "丙/中"] {
+            t.put(&format!("{top}/sub/a.bin"), vec![1; 1_500_000]);
+            t.put(&format!("{top}/sub/b.bin"), vec![2; 1_600_000]);
+            if top != "丙/中" {
+                t.put(&format!("{top}/c.bin"), vec![3; 1_700_000]);
+            }
+        }
+        for app in ["アプリ/丙", "アプリ/丁"] {
+            t.put(&format!("{app}/本体.dll"), app);
+            t.put(&format!("{app}/部品.dat"), vec![4; 1_300_000]);
+            t.put(&format!("開発/{app}/.git/x"), app);
+            t.put(&format!("開発/{app}/図.png"), vec![5; 1_400_000]);
+        }
+        let open = |room: u64| {
+            let mut b = Bench::new();
+            play_safe(&mut b, &t);
+            let d = t.0.clone();
+            b.app.dupes.gear.bin = Arc::new(move || {
+                let mut bin = crate::remove::tests::FakeBin::new(&d);
+                bin.room = room;
+                Box::new(bin)
+            });
+            let ctx = b.ctx.clone();
+            b.app.open_dupes(t.path(""), &ctx);
+            b.settle();
+            b.press("まとめて選ぶ");
+            b.settle();
+            assert!(!b.app.dupes.asking());
+            b
+        };
+        // ごみ箱に入る分だけ。大きいものが入らなくても、小さいものは選ぶ
+        let b = open(2_500_000);
+        assert!(b.shows("ごみ箱に入りきらない ") && b.shows("印を全部外す"), "{:?}", b.texts);
+
+        let mut b = open(u64::MAX);
+        assert!(b.shows("印をつけました。まだ消えていません") && b.shows("消せないか、必要かもしれない ") && b.shows("1MB未満 3組"), "{:?}", b.texts);
+        assert!(!b.shows("まとめて選ぶ"));
+        // 選んだものどうしが食い違わないので、そのまま確認へ進める
+        b.press("ごみ箱へ…");
+        assert!(b.app.dupes.asking(), "{:?}", b.texts);
+        std::thread::sleep(Duration::from_millis(650));
+        b.press("ごみ箱へ移す");
+        b.settle();
+        assert!(!b.shows("安全のため残したもの") && !b.shows("想定外"), "{:?}", b.texts);
+        let left = |p: &[&str]| p.iter().filter(|p| t.0.join(p).exists()).count();
+        for n in ["大", "中", "小"] {
+            assert_eq!(left(&[&format!("写真0/{n}.jpg"), &format!("写真1/{n}.jpg"), &format!("写真2/{n}.jpg")]), 1, "{n}は1つだけ残る");
+        }
+        // 食い違うまとまりは、一度に全部は片づかないことがある。残す側に倒れていればよい
+        assert_eq!(left(&["甲/sub/a.bin", "乙/sub/a.bin", "丙/中/sub/a.bin"]), 1);
+        assert_eq!(left(&["甲/c.bin", "乙/c.bin"]), 2);
+        assert_eq!(left(&["単独/x.mp4", "単独/y.mp4"]), 1);
+        assert_eq!(left(&["小物/x.txt", "小物/y.txt", "控えx/backup/z.zip", "控えy/backup/z.zip"]), 4);
+        assert_eq!(left(&["アプリ/丙/部品.dat", "アプリ/丁/部品.dat", "開発/アプリ/丙/図.png", "開発/アプリ/丁/図.png"]), 4, "触ってはいけないもの");
+    }
+
+    #[test]
+    fn contradicting_marks_are_refused() {
+        let t = Temp::new("ui-conflict");
+        for top in ["甲", "乙", "丙/中"] {
+            t.put(&format!("{top}/sub/a.bin"), vec![1; 5000]);
+            t.put(&format!("{top}/sub/b.bin"), vec![2; 6000]);
+            if top != "丙/中" {
+                t.put(&format!("{top}/c.bin"), vec![3; 7000]);
+            }
+        }
+        let mut b = Bench::new();
+        play_safe(&mut b, &t);
+        let ctx = b.ctx.clone();
+        b.app.open_dupes(t.path(""), &ctx);
+        b.settle();
+        // 「甲と乙」と「甲\sub、乙\sub、丙\中\sub」の2つのまとまりになる
+        let rows = |b: &Bench, s: &str| b.texts.iter().filter(|x| x.0 == s && x.1.left() < 700.0).map(|x| x.1.center().y).collect::<Vec<_>>();
+        let otsu = rows(&b, "乙");
+        assert!(!otsu.is_empty() && rows(&b, "sub").len() >= 3, "{:?}", b.texts);
+        // 乙を消す。もう一方では、乙の中のものを残して、甲と丙の中のものを消す
+        b.click(pos2(40.0, *otsu.last().unwrap()), PointerButton::Primary, 1);
+        let folder_of = |b: &Bench, s: &str| b.find(s, |r| r.left() < 700.0).y;
+        for f in ["甲\\", "丙\\中\\"] {
+            let y = folder_of(&b, f);
+            b.click(pos2(40.0, y), PointerButton::Primary, 1);
+        }
+        b.press("ごみ箱へ…");
+        assert!(!b.app.dupes.asking() && b.shows("印を見直してください"), "{:?}", b.texts);
+    }
+
+    /// README用の画像を、架空のデータから作り直す:
+    /// `cargo test --release --locked -- --ignored readme_screenshot`
+    #[test]
+    #[ignore = "docs/diff.png と docs/dupes.png を書き換える"]
+    fn readme_screenshot_of_tools() {
+        use crate::folder::tests::made_up;
+        const MB: u64 = 1 << 20;
+        const DAY: u32 = 86_400;
+        const T: u32 = 1_790_000_000;
+        // 名前の中の # を番号に変えて、n個ずつ並べる
+        let many = |v: &[(&str, u64, u64, u32)]| -> Vec<(String, u64, u32)> {
+            let one = |&(name, n, mb, at): &(&str, u64, u64, u32)| {
+                (0..n).map(move |k| (name.replace('#', &format!("{:04}", k + 1)), mb * MB + k * 7919, at + k as u32 * 60)).collect::<Vec<_>>()
+            };
+            v.iter().flat_map(one).collect()
+        };
+        let shared = [
+            (r"2024\紅葉\IMG_#.jpg", 210, 5, T - 700 * DAY),
+            (r"2025\花見\IMG_#.jpg", 164, 6, T - 540 * DAY),
+            (r"2025\海\IMG_#.jpg", 98, 6, T - 400 * DAY),
+        ];
+        let mut left = many(&shared);
+        let mut right = left.clone();
+        left.extend(many(&[
+            (r"2025\運動会\ダイジェスト.mp4", 1, 912, T - 30 * DAY),
+            (r"2025\運動会\入場.mp4", 1, 388, T - 340 * DAY),
+            (r"2026\夏の旅行\IMG_#.jpg", 143, 7, T - 40 * DAY),
+            (r"2026\誕生日\ケーキ.jpg", 1, 6, T - 90 * DAY),
+            (r"2026\誕生日\集合写真.jpg", 1, 8, T - 90 * DAY),
+            (r"猫\IMG_#.jpg", 77, 4, T - 200 * DAY),
+            ("アルバムの表紙.psd", 1, 96, T - 3 * DAY),
+            ("撮影メモ.txt", 1, 0, T - 60 * DAY),
+        ]));
+        right.extend(many(&[
+            (r"2025\運動会\ダイジェスト.mp4", 1, 874, T - 330 * DAY),
+            (r"2025\運動会\入場.mp4", 1, 388, T - 340 * DAY),
+            (r"2025\ぼけた写真\IMG_#.jpg", 12, 5, T - 410 * DAY),
+            (r"2026\誕生日\ケーキ.jpg", 1, 6, T - 90 * DAY),
+            (r"2026\誕生日\集合写真.jpg", 1, 8, T - 90 * DAY),
+            (r"ペット\猫\IMG_#.jpg", 77, 4, T - 200 * DAY),
+            ("アルバムの表紙.psd", 1, 91, T - 45 * DAY),
+        ]));
+        left.last_mut().unwrap().1 = 1840;
+        let (diff, checks) = crate::diff::Diff::new(made_up(r"D:\写真", &left).into(), made_up(r"F:\バックアップ\写真", &right).into());
+        assert!(checks.is_empty());
+
+        let copies = made_up(r"D:\", &many(&[
+            (r"ビデオ\旅行\沖縄.mp4", 1, 4310, T - 500 * DAY),
+            (r"ダウンロード\沖縄.mp4", 1, 4310, T - 80 * DAY),
+            (r"デスクトップ\沖縄 (1).mp4", 1, 4310, T - 20 * DAY),
+            (r"写真\2025\IMG_#.jpg", 320, 6, T - 400 * DAY),
+            (r"デスクトップ\2025 - コピー\IMG_#.jpg", 320, 6, T - 400 * DAY),
+            (r"ダウンロード\linux.iso", 1, 5900, T - 100 * DAY),
+            (r"ダウンロード\setup.exe", 1, 214, T - 70 * DAY),
+            (r"ダウンロード\setup (1).exe", 1, 214, T - 69 * DAY),
+            (r"ダウンロード\setup (2).exe", 1, 214, T - 12 * DAY),
+            (r"書類\見積書.pdf", 1, 3, T - 30 * DAY),
+            (r"書類\送付済み\見積書_最終.pdf", 1, 3, T - 29 * DAY),
+        ]));
+        let report = crate::dupes::tests::by_size(&copies);
+        let t = &copies.tree;
+        let node = |p: &str| t.find_typed(&p.split('\\').map(Into::into).collect::<Vec<_>>()).unwrap();
+        let marks = [r"ダウンロード\沖縄.mp4", r"デスクトップ\沖縄 (1).mp4", r"デスクトップ\2025 - コピー"].map(node);
+
+        let mut app = App::with_drives(vec![], true);
+        let shoot = |app: &mut App, to: &std::path::Path, size: [u32; 2]| {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let image = render::render(&ctx, size, 1.25, |ctx| app.draw(ctx));
+            std::fs::write(to, encode_png(&image).unwrap()).unwrap();
+        };
+        let docs = std::path::Path::new("docs");
+        app.diff.pretend(diff, 0.4);
+        app.dupes.gear.rules = Arc::new(|| Some(crate::remove::tests::rules_on_paper()));
+        app.dupes.gear.now = |_| None;
+        app.dupes.gear.place = |_, _| None;
+        let t = Temp::new("shots");
+        let dir = t.0.clone();
+        app.dupes.gear.bin = Arc::new(move || Box::new(crate::remove::tests::FakeBin::new(&dir)));
+        app.dupes.pretend(copies, report, 2.1);
+        app.dupes.pretend_marks(&marks);
+        // 目で確かめるときは、ボタンのある画面や狭い画面も作る
+        if let Some(to) = std::env::var_os("PICTURES").map(std::path::PathBuf::from) {
+            for (mode, name) in [(Mode::Diff, "diff"), (Mode::Dupes, "dupes")] {
+                app.mode = mode;
+                shoot(&mut app, &to.join(format!("{name}-full.png")), [1600, 900]);
+                shoot(&mut app, &to.join(format!("{name}-small.png")), [1125, 650]);
+            }
+            for k in 0..3 {
+                app.dupes.pretend_dialog(k);
+                shoot(&mut app, &to.join(format!("sweep-{k}.png")), [1600, 900]);
+            }
+            app.dupes.dismiss();
+            app.dupes.pretend_marks(&[]);
+            shoot(&mut app, &to.join("dupes-none.png"), [1600, 900]);
+            app.dupes.pretend_marks(&marks);
+        }
+        for (mode, name) in [(Mode::Diff, "diff.png"), (Mode::Dupes, "dupes.png")] {
+            app.mode = mode;
+            shoot(&mut app, &docs.join(name), [1600, 660]);
+        }
     }
 
     #[test]

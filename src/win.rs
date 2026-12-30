@@ -1,6 +1,7 @@
 //! Windows APIの薄いラッパー。unsafe はこのファイルに集める。
 //!
 //! ドライブやフォルダを開くハンドルは、すべて読み取り専用(または属性照会のみ)。
+//! ごみ箱へ移す処理だけは trash.rs に分けてある。
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -15,24 +16,30 @@ use std::ptr::{null, null_mut};
 
 use crate::tree::clean;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_NO_MORE_FILES, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_IO_PENDING, ERROR_NO_MORE_FILES, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ, GlobalFree, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE,
     LocalFree, SYSTEMTIME,
 };
 use windows_sys::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
-    GetDriveTypeW, GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
+    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
     PIPE_ACCESS_INBOUND, ReadFile, SECURITY_IDENTIFICATION,
 };
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleOutputCP, GetConsoleProcessList};
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
@@ -44,6 +51,7 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -59,10 +67,17 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONWARNING, MB_OK, MessageBoxW, SW_HIDE, SW_SHOWNORMAL,
+use windows_sys::Win32::UI::Shell::{
+    DragAcceptFiles, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH, ShellExecuteExW,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ChangeWindowMessageFilterEx, MB_ICONWARNING, MB_OK, MSG, MSGFLT_ALLOW, MessageBoxW, SW_HIDE, SW_SHOWNORMAL, WM_DROPFILES,
+};
+use windows_sys::core::GUID;
+
+pub mod limited;
+pub mod trash;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DRIVE_FIXED: u32 = 3;
@@ -391,6 +406,27 @@ pub fn is_ssd(letter: char) -> Option<bool> {
     }
 }
 
+/// キャッシュを通さない読み取りで、位置・長さ・バッファを揃える単位。
+pub const ALIGN: usize = 4096;
+
+/// キャッシュなし読み取り用に、先頭が4KB境界に揃ったバッファ。
+pub struct AlignedBuf {
+    data: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl AlignedBuf {
+    pub fn new(len: usize) -> Self {
+        let data = vec![0u8; len + ALIGN];
+        let start = data.as_ptr().align_offset(ALIGN);
+        Self { data, start, len }
+    }
+    pub fn get(&mut self) -> &mut [u8] {
+        &mut self.data[self.start..self.start + self.len]
+    }
+}
+
 /// 読み取り専用で開いたボリューム。複数スレッドから同時に読める。
 ///
 /// NTFSはボリュームを開いて最初に読むとき、未書き込みデータの書き出しを待つ(実測で0.3〜1秒)。
@@ -528,6 +564,89 @@ pub fn read_dir_chunk(dir: &File, buf: &mut [u64]) -> io::Result<bool> {
     if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(false) } else { Err(e) }
 }
 
+/// ファイルの読み方。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// ところどころを読む。
+    Pieces,
+    /// 最初から最後まで読む。
+    Whole,
+    /// 最初から最後まで、キャッシュを通さずに読む。大きいファイルではこのほうが速く、
+    /// 他のアプリのためのキャッシュも追い出さない。位置と長さは `ALIGN` に揃えること。
+    Direct,
+}
+
+/// ファイルを、中身を読むために開く。クラウドにしかないものを取り寄せさせない。
+pub fn open_content(path: &str, access: Access) -> io::Result<File> {
+    let hint = match access {
+        Access::Pieces => 0,
+        Access::Whole => FILE_FLAG_SEQUENTIAL_SCAN,
+        Access::Direct => FILE_FLAG_NO_BUFFERING,
+    };
+    OpenOptions::new()
+        .access_mode(GENERIC_READ)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL | hint)
+        .open(path)
+}
+
+pub struct FileInfo {
+    pub size: u64,
+    pub attributes: u32,
+    /// 作られた日時(FILETIME)。
+    pub created: u64,
+    /// 同じ実体についている名前の数。2以上ならハードリンク。
+    pub links: u32,
+}
+
+pub fn file_info(f: &File) -> io::Result<FileInfo> {
+    unsafe {
+        let mut i: BY_HANDLE_FILE_INFORMATION = zeroed();
+        if GetFileInformationByHandle(f.as_raw_handle(), &mut i) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let join = |high: u32, low: u32| (high as u64) << 32 | low as u64;
+        Ok(FileInfo {
+            size: join(i.nFileSizeHigh, i.nFileSizeLow),
+            attributes: i.dwFileAttributes,
+            created: join(i.ftCreationTime.dwHighDateTime, i.ftCreationTime.dwLowDateTime),
+            links: i.nNumberOfLinks,
+        })
+    }
+}
+
+/// Windows付属のSHA-256。CPUの専用命令があれば使ってくれるので速い。
+pub struct Sha256(BCRYPT_HASH_HANDLE);
+
+impl Sha256 {
+    pub fn new() -> io::Result<Self> {
+        let mut h = null_mut();
+        succeeded(unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, null_mut(), 0, null(), 0, 0) })?;
+        Ok(Self(h))
+    }
+    pub fn update(&mut self, data: &[u8]) -> io::Result<()> {
+        for part in data.chunks(1 << 30) {
+            succeeded(unsafe { BCryptHashData(self.0, part.as_ptr(), part.len() as u32, 0) })?;
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> io::Result<[u8; 32]> {
+        let mut out = [0; 32];
+        succeeded(unsafe { BCryptFinishHash(self.0, out.as_mut_ptr(), 32, 0) })?;
+        Ok(out)
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        unsafe { BCryptDestroyHash(self.0) };
+    }
+}
+
+fn succeeded(status: i32) -> io::Result<()> {
+    if status >= 0 { Ok(()) } else { Err(io::Error::other(format!("ハッシュ計算の失敗 {status:#x}"))) }
+}
+
 /// u64のバッファをバイト列として見る。
 pub fn as_bytes(buf: &[u64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), size_of_val(buf)) }
@@ -542,6 +661,11 @@ fn local(unix: u32) -> Option<SYSTEMTIME> {
             && SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) != 0;
         ok.then_some(local)
     }
+}
+
+/// いまのUNIX秒。
+pub fn now() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
 }
 
 /// UNIX秒を "2026-12-26T00:05:00Z" 形式(UTC)に。
@@ -610,6 +734,163 @@ pub fn save_dialog(owner: isize, title: &str, file_name: &str, kind: &str, ext: 
     }
 }
 
+/// COMの部品。持ち主がいなくなったら手放す。
+struct Com(*mut core::ffi::c_void);
+
+impl Com {
+    /// `n` 番目の機能。番号と `F` の型は、Windowsの定義(ShObjIdl_core.h)に合わせること。
+    unsafe fn method<F: Copy>(&self, n: usize) -> F {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        unsafe {
+            let table = *self.0.cast::<*const usize>();
+            std::mem::transmute_copy(&*table.add(n))
+        }
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        type Release = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+        unsafe { self.method::<Release>(2)(self.0) };
+    }
+}
+
+/// フォルダを選ぶ、エクスプローラーと同じ見た目の画面を出す。キャンセルなら None。
+/// 閉じるまで戻らないので、画面とは別のスレッドで呼ぶこと。
+pub fn pick_folder(owner: isize, title: &str) -> Option<String> {
+    unsafe {
+        let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let picked = show_folder_dialog(owner as HWND, &wide(title));
+        if com >= 0 {
+            CoUninitialize();
+        }
+        picked
+    }
+}
+
+unsafe fn show_folder_dialog(owner: HWND, title: &[u16]) -> Option<String> {
+    use core::ffi::c_void;
+    // IFileOpenDialog
+    const ID: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+    type Show = unsafe extern "system" fn(*mut c_void, HWND) -> i32;
+    type SetOptions = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    type GetOptions = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type SetTitle = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+    type GetResult = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    type GetDisplayName = unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32;
+    unsafe {
+        let mut p = null_mut();
+        if CoCreateInstance(&FileOpenDialog, null_mut(), CLSCTX_INPROC_SERVER, &ID, &mut p) < 0 {
+            return None;
+        }
+        let dialog = Com(p);
+        let mut options = 0;
+        dialog.method::<GetOptions>(10)(dialog.0, &mut options);
+        dialog.method::<SetOptions>(9)(dialog.0, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        dialog.method::<SetTitle>(17)(dialog.0, title.as_ptr());
+        if dialog.method::<Show>(3)(dialog.0, owner) < 0 {
+            return None;
+        }
+        let mut p = null_mut();
+        if dialog.method::<GetResult>(20)(dialog.0, &mut p) < 0 {
+            return None;
+        }
+        let item = Com(p);
+        let mut name = null_mut();
+        if item.method::<GetDisplayName>(5)(item.0, SIGDN_FILESYSPATH, &mut name) < 0 {
+            return None;
+        }
+        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+        let path = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+        CoTaskMemFree(name.cast());
+        Some(path)
+    }
+}
+
+/// ウィンドウに落とされたファイルやフォルダ。
+pub struct Dropped {
+    pub paths: Vec<PathBuf>,
+    /// ウィンドウの左上から数えたピクセル位置。
+    pub at: [i32; 2],
+}
+
+/// ドロップを受け取れるようにする。
+///
+/// 画面ライブラリが使う新しい方式は、管理者のウィンドウにはエクスプローラーから落とせない。
+/// 古い方式(WM_DROPFILES)なら、こちらが許せば届く。
+pub fn accept_drops(window: isize) {
+    // ファイル名の受け渡しに使われる、名前のついていないメッセージ
+    const WM_COPYGLOBALDATA: u32 = 0x49;
+    unsafe {
+        for m in [WM_DROPFILES, WM_COPYGLOBALDATA] {
+            ChangeWindowMessageFilterEx(window as HWND, m, MSGFLT_ALLOW, null_mut());
+        }
+        DragAcceptFiles(window as HWND, 1);
+    }
+}
+
+/// `message` がドロップの知らせなら、中身を取り出して片づける。
+///
+/// この知らせは、普段の権限のどんなプログラムからも届く。でたらめな値でWindowsの関数を呼ぶとメモリが壊れるので、
+/// 本物らしいかを先に見て、中身は写しを取ってから自分で読む。おかしければ、何も落とされなかったことにする。
+///
+/// # Safety
+/// `message` は、このスレッドが受け取った本物の MSG を指していること。
+pub unsafe fn take_drop(message: *const core::ffi::c_void) -> Option<Dropped> {
+    let m = unsafe { &*message.cast::<MSG>() };
+    let nothing = Dropped { paths: vec![], at: [0, 0] };
+    (m.message == WM_DROPFILES).then(|| read_drop(m.wParam).unwrap_or(nothing))
+}
+
+fn read_drop(handle: usize) -> Option<Dropped> {
+    const LARGEST: usize = 64 << 20;
+    // ほかのプロセスから渡されたものは、Windowsがこの種類の番号(末尾が8)で写しを作る。この種類なら、
+    // 実在するかをWindowsが表で確かめてくれる。ほかの値はただのアドレスとみなされ、確かめずに読まれてしまう
+    if handle & 0xf != 8 {
+        return None;
+    }
+    let h = handle as HGLOBAL;
+    unsafe {
+        let size = GlobalSize(h);
+        if !(DROP_HEAD..=LARGEST).contains(&size) {
+            return None;
+        }
+        let p = GlobalLock(h);
+        if p.is_null() {
+            return None;
+        }
+        let copy = std::slice::from_raw_parts(p.cast::<u8>(), size).to_vec();
+        GlobalUnlock(h);
+        let dropped = parse_drop(&copy)?;
+        GlobalFree(h);
+        Some(dropped)
+    }
+}
+
+/// DROPFILES の頭の大きさ。名前の始まる位置(4) x(4) y(4) 枠の上か(4) UTF-16か(4)。
+const DROP_HEAD: usize = 20;
+
+fn parse_drop(bytes: &[u8]) -> Option<Dropped> {
+    let number = |at: usize| bytes.get(at..at + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (start, wide) = (usize::try_from(number(0)?).ok()?, number(16)? != 0);
+    if start < DROP_HEAD || !wide {
+        return None;
+    }
+    let names: Vec<u16> = bytes.get(start..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    // 名前は0で区切られ、最後は0が2つ続く。途中で終わっているものは使わない
+    let mut paths = Vec::new();
+    let mut rest = &names[..];
+    while paths.len() < 100 {
+        let len = rest.iter().position(|&c| c == 0)?;
+        if len == 0 {
+            break;
+        }
+        paths.push(PathBuf::from(std::ffi::OsString::from_wide(&rest[..len])));
+        rest = &rest[len + 1..];
+    }
+    Some(Dropped { paths, at: [number(4)?, number(8)?] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +909,78 @@ mod tests {
         assert_eq!(encode("¥😀", 932), b"???", "\\ に化けない");
         assert_eq!(encode("写", 65001), "写".as_bytes());
         assert_eq!(encode("a", 50220), b"a", "指定を受け付けない文字コード");
+    }
+
+    fn drop_data(start: i32, wide: i32, names: &str) -> Vec<u8> {
+        let mut d: Vec<u8> = [start, 30, 40, 0, wide].iter().flat_map(|v| v.to_le_bytes()).collect();
+        d.extend(names.encode_utf16().flat_map(u16::to_le_bytes));
+        d
+    }
+
+    #[test]
+    fn reads_only_well_formed_drops() {
+        let good = parse_drop(&drop_data(20, 1, "C:\\写真\0D:\\b\0\0")).unwrap();
+        assert_eq!((good.paths, good.at), (vec![PathBuf::from(r"C:\写真"), PathBuf::from(r"D:\b")], [30, 40]));
+        for bad in [
+            drop_data(20, 1, "C:\\a"), drop_data(20, 1, "C:\\a\0"), drop_data(20, 1, ""), drop_data(20, 0, "a\0\0"),
+            drop_data(0, 1, "a\0\0"), drop_data(-1, 1, "a\0\0"), drop_data(i32::MAX, 1, "a\0\0"), drop_data(9999, 1, "a\0\0"),
+            vec![], vec![0; 19],
+        ] {
+            assert!(parse_drop(&bad).is_none(), "{bad:?}");
+        }
+        for bad in [0, 1, 8, 0x18, 0xdead_beef, 0xdead_bee8, usize::MAX, usize::MAX - 7, 0x7fff_ffff_fff8, (&raw const good.at) as usize] {
+            assert!(read_drop(bad).is_none(), "{bad:x}");
+        }
+    }
+
+    /// 別のプロセスから届いたドロップ。同じ実行ファイルをもう1つ動かして、そちらから送る。
+    #[test]
+    fn takes_drops_from_another_process() {
+        use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, PM_REMOVE, PeekMessageW, PostMessageW};
+        const NAME: &str = "win::tests::takes_drops_from_another_process";
+        let cases = [
+            drop_data(20, 1, "C:\\写真\0\0"), drop_data(20, 1, "C:\\写真"), drop_data(0x7000_0000, 1, "x\0\0"), drop_data(20, 1, "D:\\終わり\0\0"),
+        ];
+        if let Ok(window) = std::env::var("SSD_CHECK_DROP_TO") {
+            for data in &cases {
+                unsafe {
+                    let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), GlobalLock(h).cast(), data.len());
+                    GlobalUnlock(h);
+                    assert!(PostMessageW(window.parse::<isize>().unwrap() as HWND, WM_DROPFILES, h as usize, 0) != 0);
+                }
+            }
+            return;
+        }
+        let window = unsafe {
+            CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 10, 10, null_mut(), null_mut(), null_mut(), null())
+        };
+        assert!(!window.is_null());
+        accept_drops(window as isize);
+        // 送る側は、受け取られるまで待たされる。こちらは止まらずに受け取り続ける
+        let mut sender = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("SSD_CHECK_DROP_TO", (window as isize).to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut got = Vec::new();
+        for _ in 0..500 {
+            let mut m: MSG = unsafe { zeroed() };
+            while unsafe { PeekMessageW(&mut m, window, 0, 0, PM_REMOVE) } != 0 {
+                if let Some(d) = unsafe { take_drop((&raw const m).cast()) } {
+                    got.push(d.paths);
+                }
+            }
+            if got.len() == cases.len() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        unsafe { DestroyWindow(window) };
+        assert!(sender.wait().unwrap().success());
+        assert_eq!(got, [vec![PathBuf::from(r"C:\写真")], vec![], vec![], vec![PathBuf::from(r"D:\終わり")]]);
     }
 
     #[test]
@@ -658,6 +1011,31 @@ mod tests {
         let server = PipeServer::create().unwrap();
         let _other = open_pipe(&server.name).unwrap();
         assert!(server.accept(std::process::id() + 4).is_err());
+    }
+
+    /// フォルダを選ぶ画面が実際に出る。すぐに「決定」と「キャンセル」を自分で押す。
+    #[test]
+    #[ignore = "フォルダを選ぶ画面が一瞬出る"]
+    fn folder_dialog_returns_a_real_folder() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IDCANCEL, IDOK, PostMessageW, WM_COMMAND};
+        for (button, chosen) in [(IDOK, true), (IDCANCEL, false)] {
+            let title = format!("ssd-check test {button} {}", std::process::id());
+            let t = title.clone();
+            std::thread::spawn(move || {
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let h = unsafe { FindWindowW(null(), wide(&t).as_ptr()) };
+                    if !h.is_null() {
+                        // 中身の準備が終わる前に押しても効かないので、少し待つ
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        unsafe { PostMessageW(h, WM_COMMAND, button as usize, 0) };
+                    }
+                }
+            });
+            let got = pick_folder(0, &title);
+            assert_eq!(got.is_some(), chosen, "{button}");
+            assert!(got.is_none_or(|p| std::path::Path::new(&p).is_dir()));
+        }
     }
 
     /// 実際に小さな画面が出る。すぐに自分で閉じる。

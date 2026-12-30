@@ -4,13 +4,15 @@ version = "1.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "SSDのフォルダ容量をMFTから高速に可視化する、読み取り専用ツール"
+description = "SSDのフォルダ容量を高速に可視化し、フォルダの比較と重複の片づけもできるツール"
 
 [dependencies]
 # 機能は最小限(OpenGL描画のみ)。フォントはWindows付属のものを実行時に読む
 eframe = { version = "=0.33.3", default-features = false, features = ["glow"] }
 # 画像の保存用。eframeがもともと使っているものと同じ版なので、クレートは増えない
 png = "=0.18.1"
+# フォルダのドロップを受け取るため。これもeframeが使っているものと同じ版
+winit = { version = "=0.30.13", default-features = false }
 
 [dependencies.windows-sys]
 version = "=0.61.2"
@@ -19,15 +21,18 @@ features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Storage_CloudFilters",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

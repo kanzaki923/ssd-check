@@ -9,34 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use crate::ntfs::{self, ATTR_BITMAP, ATTR_DATA, Content, Run};
 use crate::scan::{MAX_ITEMS, Progress, Scanned};
 use crate::tree::{Batch, F_DIR, F_LINK, NONE, Raw};
-use crate::win::{NtfsInfo, Volume};
+use crate::win::{ALIGN, AlignedBuf, NtfsInfo, Volume};
 
 const CHUNK: usize = 1 << 20;
-const ALIGN: usize = 4096;
 /// 同時に読む本数。遅いSSDほど多いほうが効き、速いSSDでは差が出ない。
 const WORKERS: usize = 32;
 /// 読み飛ばしを判断する単位(レコード数)。
 const GRANULE: usize = 64;
 /// この個数以下の空き単位は、分けて読むより続けて読むほうが速い。
 const MAX_GAP: usize = 4;
-
-/// キャッシュなし読み取り用に、先頭が4KB境界に揃ったバッファ。
-struct AlignedBuf {
-    data: Vec<u8>,
-    start: usize,
-    len: usize,
-}
-
-impl AlignedBuf {
-    fn new(len: usize) -> Self {
-        let data = vec![0u8; len + ALIGN];
-        let start = data.as_ptr().align_offset(ALIGN);
-        Self { data, start, len }
-    }
-    fn get(&mut self) -> &mut [u8] {
-        &mut self.data[self.start..self.start + self.len]
-    }
-}
 
 struct Extra {
     base: u32,

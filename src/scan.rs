@@ -1,7 +1,7 @@
 //! ドライブの一覧と、スキャン方式の選択。
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use crate::fmt::count;
 use crate::tree::{Batch, Tree};
@@ -15,6 +15,8 @@ pub struct Progress {
     pub done: AtomicUsize,
     /// 0なら総数不明(フォルダ走査)。
     pub total: AtomicUsize,
+    /// 重複さがしで、残りを全部調べたときに増えうる「余分」の上限(バイト)。
+    pub rest: AtomicU64,
     cancelled: AtomicBool,
 }
 
@@ -128,7 +130,7 @@ pub fn scan(drive: &Drive, elevated: bool, progress: &Progress) -> Result<ScanRe
         via_mft,
         fallback,
         denied: s.denied,
-        finished: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32),
+        finished: win::now(),
         elapsed: start.elapsed(),
     })
 }

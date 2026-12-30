@@ -4,16 +4,18 @@
 //! 1項目ずつ問い合わせず一覧をまとめて受け取り、フォルダ単位で並列化している。
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
 use crate::ntfs::filetime_to_unix;
 use crate::scan::{MAX_ITEMS, Progress, Scanned};
-use crate::tree::{Batch, F_DIR, F_LINK, Raw};
+use crate::tree::{Batch, F_ALIAS, F_CLOUD, F_DENIED, F_DIR, F_LINK, Raw};
 use crate::win;
 
 const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_REPARSE: u32 = 0x400;
+/// 読むとダウンロードなどが起きる印(OFFLINE、RECALL_ON_OPEN、RECALL_ON_DATA_ACCESS)。
+pub const ATTR_REMOTE: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 /// 別の場所を指すリンク(ジャンクション等)を示すビット。OneDriveのフォルダなどには立たない。
 const TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
@@ -53,25 +55,35 @@ impl Queue {
 struct WorkerOut {
     batch: Batch,
     file_ids: Vec<u64>,
+    denied: Vec<u32>,
+}
+
+/// サイズとして何を数えるか。
+#[derive(Clone, Copy)]
+pub enum Measure {
+    /// ディスク上で使っている量。`folder` はフォルダ1つが使う量。
+    OnDisk { folder: u64 },
+    /// ファイルの中身の長さ。
+    Length,
 }
 
 pub fn scan(letter: char, ntfs: bool, progress: &Progress) -> Result<Scanned, String> {
     // NTFS以外ではフォルダも最低1クラスタ使う。exFATはクラスタが128KBなどと大きく、無視できない
     let dir_size = if ntfs { 0 } else { win::cluster_size(letter).unwrap_or(0) };
-    scan_path(&format!(r"\\?\{letter}:\"), ntfs, dir_size, progress)
+    scan_path(&format!(r"\\?\{letter}:\"), ntfs, Measure::OnDisk { folder: dir_size }, progress)
 }
 
-fn scan_path(
+/// `root` 以下を全部たどる。`dedupe_links` なら、ハードリンクの2つ目以降の名前は大きさ0にする。
+pub fn scan_path(
     root: &str,
     dedupe_links: bool,
-    dir_size: u64,
+    measure: Measure,
     progress: &Progress,
 ) -> Result<Scanned, String> {
-    win::open_dir(root).map_err(|e| format!("ドライブを開けません: {e}"))?;
+    win::open_dir(root).map_err(|e| format!("開けません: {e}"))?;
     let queue =
         Queue { state: Mutex::new((vec![(0, root.to_owned())], 0)), wake: Condvar::new() };
     let next_id = AtomicU32::new(1);
-    let denied = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
 
     let mut outs: Vec<WorkerOut> = std::thread::scope(|s| {
@@ -88,8 +100,8 @@ fn scan_path(
                         }
                         let before = out.batch.raws.len();
                         let mut found = Vec::new();
-                        if !list(id, &path, dir_size, &mut buf, &next_id, &mut out, &mut found) {
-                            denied.fetch_add(1, Relaxed);
+                        if !list(id, &path, measure, &mut buf, &next_id, &mut out, &mut found) {
+                            out.denied.push(id);
                         }
                         progress.done.fetch_add(out.batch.raws.len() - before, Relaxed);
                         queue.finish(found);
@@ -111,15 +123,22 @@ fn scan_path(
             for (r, &file_id) in o.batch.raws.iter_mut().zip(&o.file_ids) {
                 if r.size > 0 && !seen.insert(file_id) {
                     r.size = 0;
+                    r.flags |= F_ALIAS;
                 }
             }
+        }
+    }
+    let denied: HashSet<u32> = outs.iter().flat_map(|o| o.denied.iter().copied()).collect();
+    if !denied.is_empty() {
+        for r in outs.iter_mut().flat_map(|o| &mut o.batch.raws).filter(|r| denied.contains(&r.id)) {
+            r.flags |= F_DENIED;
         }
     }
     Ok(Scanned {
         batches: outs.into_iter().map(|o| o.batch).collect(),
         root_id: 0,
         id_space: next_id.into_inner() as usize,
-        denied: denied.into_inner(),
+        denied: denied.len(),
     })
 }
 
@@ -127,7 +146,7 @@ fn scan_path(
 fn list(
     parent: u32,
     path: &str,
-    dir_size: u64,
+    measure: Measure,
     buf: &mut [u64],
     next_id: &AtomicU32,
     out: &mut WorkerOut,
@@ -160,14 +179,23 @@ fn list(
                     let name = String::from_utf16_lossy(&e.name().collect::<Vec<_>>());
                     found.push((id, format!("{path}{sep}{name}")));
                 }
+                let size = match measure {
+                    Measure::OnDisk { folder } if is_dir => folder,
+                    Measure::OnDisk { .. } => e.allocated,
+                    Measure::Length if is_dir || is_link => 0,
+                    Measure::Length => e.length,
+                };
+                let cloud = !is_dir && e.attributes & ATTR_REMOTE != 0;
                 out.batch.raws.push(Raw {
                     id,
                     parent,
-                    size: if is_dir { dir_size } else { e.allocated },
+                    size,
                     modified: filetime_to_unix(e.modified),
                     name_off,
                     name_len,
-                    flags: if is_dir { F_DIR } else { 0 } | if is_link { F_LINK } else { 0 },
+                    flags: if is_dir { F_DIR } else { 0 }
+                        | if is_link { F_LINK } else { 0 }
+                        | if cloud { F_CLOUD } else { 0 },
                 });
                 out.file_ids.push(e.file_id);
             }
@@ -183,6 +211,7 @@ fn list(
 struct Entry<'a> {
     next: usize,
     modified: u64,
+    length: u64,
     allocated: u64,
     attributes: u32,
     reparse_tag: u32,
@@ -198,6 +227,7 @@ impl<'a> Entry<'a> {
         Some(Entry {
             next: u32_at(0)? as usize,
             modified: u64_at(24)?,
+            length: u64_at(40)?,
             allocated: u64_at(48)?,
             attributes: u32_at(56)?,
             // リパースポイントでは、拡張属性サイズの欄にタグが入る
@@ -226,7 +256,7 @@ mod tests {
             // 実在するフォルダを、"\.\" を重ねて見かけだけ深くする
             let path = format!("{}{}", std::env::temp_dir().display(), r"\.".repeat(depth));
             let (mut out, mut found) = (WorkerOut::default(), vec![]);
-            list(0, &path, 0, &mut vec![0u64; 32 << 10], &AtomicU32::new(1), &mut out, &mut found)
+            list(0, &path, Measure::Length, &mut vec![0u64; 32 << 10], &AtomicU32::new(1), &mut out, &mut found)
         };
         assert!(list_at(10));
         assert!(!list_at(MAX_DEPTH + 1));
@@ -243,10 +273,10 @@ mod tests {
         let root = format!(r"\\?\{}", dir.display());
         let cancelled = Progress::default();
         cancelled.cancel();
-        assert!(scan_path(&root, true, 0, &cancelled).is_err());
+        assert!(scan_path(&root, true, Measure::OnDisk { folder: 0 }, &cancelled).is_err());
         assert!(cancelled.is_preparing(), "中止後は何も読まない");
 
-        let s = scan_path(&root, true, 0, &Progress::default()).unwrap();
+        let s = scan_path(&root, true, Measure::OnDisk { folder: 0 }, &Progress::default()).unwrap();
         let t = Tree::build(s.batches, s.root_id, s.id_space, "T:");
         fs::remove_dir_all(&dir).unwrap();
 

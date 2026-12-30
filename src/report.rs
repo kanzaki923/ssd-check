@@ -146,7 +146,7 @@ fn json_node(out: &mut String, t: &Tree, i: u32, depth: usize, min: u64, top: bo
 }
 
 /// JSONの文字列。日本語なども \\uXXXX にして、受け取る側の文字コードによらず読めるようにする。
-fn json_string(s: &str) -> String {
+pub fn json_string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.encode_utf16() {
         match u8::try_from(c) {

@@ -4,6 +4,12 @@ pub const NONE: u32 = u32::MAX;
 pub const F_DIR: u8 = 1;
 /// ジャンクションやシンボリックリンクなど。中身は実体側で数えるのでここでは0になる。
 pub const F_LINK: u8 = 2;
+/// 実体がクラウドにしかないファイル。読むとダウンロードが始まってしまう。
+pub const F_CLOUD: u8 = 4;
+/// 中身を一覧できなかったフォルダ。
+pub const F_DENIED: u8 = 8;
+/// ハードリンクの2つ目以降の名前。実体は別の場所で数えている。
+pub const F_ALIAS: u8 = 16;
 
 /// スキャナが出す1件分。`id` はスキャナ内で一意な番号(MFTならレコード番号)。
 pub struct Raw {
@@ -72,6 +78,9 @@ impl Node {
     }
     pub fn is_link(&self) -> bool {
         self.flags & F_LINK != 0
+    }
+    pub fn has(&self, flags: u8) -> bool {
+        self.flags & flags != 0
     }
 }
 
@@ -243,10 +252,24 @@ impl Tree {
         let chain = self.ancestry(i);
         let mut s: String =
             chain.iter().map(|&n| self.name(n)).collect::<Vec<_>>().join("\\");
-        if chain.len() == 1 {
+        if chain.len() == 1 && s.ends_with(':') {
             s.push('\\');
         }
         s
+    }
+    /// ルートを除いた "Users\me\a.txt" 形式の場所。
+    pub fn relative(&self, i: u32) -> String {
+        self.ancestry(i)[1..].iter().map(|&n| self.name(n)).collect::<Vec<_>>().join("\\")
+    }
+    /// 親が必ず子より先に来る並び。
+    pub fn order(&self) -> Vec<u32> {
+        let mut v = vec![self.root];
+        let mut head = 0;
+        while head < v.len() {
+            v.extend_from_slice(self.children(v[head]));
+            head += 1;
+        }
+        v
     }
     /// 人が入力したフォルダ名の並びで探す。Windowsの流儀に合わせ、大文字と小文字は区別しない。
     pub fn find_typed(&self, names: &[String]) -> Option<u32> {

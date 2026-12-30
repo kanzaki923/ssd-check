@@ -1803,6 +1803,7 @@ dependencies = [
  "eframe",
  "png",
  "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]
