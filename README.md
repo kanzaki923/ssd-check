@@ -21,7 +21,7 @@ zipを展開して、`ssd-check.exe` を好きな場所に置くだけ。消す�
 気になる場合は、配布ページのSHA-256と照らし合わせるか、ソースから[ビルド](#ビルド)できる。
 
 ```powershell
-Get-FileHash .\ssd-check-1.0.0-windows-x64.zip
+Get-FileHash .\ssd-check-1.1.0-windows-x64.zip
 ```
 
 ## 使い方

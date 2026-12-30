@@ -11,8 +11,9 @@ import subprocess
 
 TARGET = "x86_64-pc-windows-msvc"
 NAMES = ("license", "licence", "copying", "copyright", "unlicense", "notice")
-# Rustの標準ライブラリに含まれ、Windowsで組み込まれうる他作のクレート
-STD_PARTS = ("cfg-if", "hashbrown", "rustc-demangle", "windows-sys", "windows-targets", "windows_x86_64_msvc")
+# Rustの標準ライブラリに含まれ、Windowsで組み込まれうる他作のクレート。
+# 同じ名前で版の違うものがあれば、どれが組み込まれるかは分からないので、全部載せる
+STD_PARTS = ("cfg-if", "hashbrown", "libm", "rustc-demangle", "windows-link", "windows-sys")
 
 
 def cargo(*args):
@@ -48,8 +49,11 @@ def std_owners(page):
     out = []
     part = page.split('id="in-tree-files"')[1].split('id="out-of-tree-dependencies"')[0]
     for box in part.split("<b>File/Directory:</b>")[1:]:
-        where = re.search(r"<code>(.*?)</code>", box)[1]
         license = html.unescape(re.search(r"<b>License:</b>(.*?)</p>", box, re.S)[1]).strip()
+        # プログラムに組み込んだときは表示しなくてよい、という例外がついている。場所が書かれていないこともある
+        if "LLVM-exception" in license:
+            continue
+        where = re.search(r"<code>(.*?)</code>", box)[1]
         for who in re.findall(r"<b>Copyright:</b>(.*?)</p>", box, re.S):
             who = html.unescape(who).strip()
             # Windowsでは使われないものと、Rust自身の表示(別に載せる)は除く
@@ -69,7 +73,9 @@ def std_parts(page):
             continue
         license = html.unescape(re.search(r"<b>License:</b>(.*?)</p>", section, re.S)[1]).strip()
         notices = dict(re.findall(r"<code>([^<]*)</code></summary>\s*<pre>(.*?)</pre>", section, re.S))
-        key = next(k for k in sorted(notices) if "MIT" in k.upper())
+        # 「LICENSE.txt」のように、名前から種類が分からないこともある
+        keys = sorted(notices)
+        key = next((k for k in keys if "MIT" in k.upper()), None) or next(k for k in keys if k.upper().startswith("LICENSE"))
         text = html.unescape(notices[key]).strip()
         out.append((title, license, "\n".join(l.rstrip() for l in text.splitlines())))
     missing = set(STD_PARTS) - {t.rsplit("-", 1)[0] for t, _, _ in out}
