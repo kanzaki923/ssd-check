@@ -138,10 +138,11 @@ mod tests {
         let t = Temp::new("admin");
         let plain = |p: &std::path::Path| std::fs::canonicalize(p).unwrap().display().to_string().trim_start_matches(r"\\?\").to_owned();
         // 管理者だけが触れるフォルダ
-        let secret = t.put("管理者だけ/a.txt", "x");
-        let up = secret.parent().unwrap();
-        let r = std::process::Command::new("icacls").arg(up).args(["/inheritance:r", "/grant", "*S-1-5-32-544:(OI)(CI)F", "/T"]).output().unwrap();
+        let up = &t.0.join("管理者だけ");
+        std::fs::create_dir(up).unwrap();
+        let r = std::process::Command::new("icacls").arg(up).args(["/inheritance:r", "/grant", "*S-1-5-32-544:(OI)(CI)F"]).output().unwrap();
         assert!(r.status.success());
+        let secret = t.put("管理者だけ/a.txt", "x");
         assert!(std::fs::read(&secret).is_ok(), "管理者なら読める");
         let (mine, path) = (t.put("自分の.txt", "y"), plain(&secret));
         let mine_path = plain(&mine);
@@ -158,11 +159,19 @@ mod tests {
         let place = trash::whereabouts(&held).unwrap();
         drop(held);
         trash::tests::clean_up(&place);
+        assert!(std::fs::read(&secret).is_ok(), "終わったら元に戻る");
+    }
+
+    /// 画面と同じ流れで、管理者から権限を外して片づける。
+    #[test]
+    #[ignore = "管理者で動かす。ごみ箱に一瞬だけ物が入る"]
+    fn clears_from_an_admin_process() {
+        assert!(is_elevated(), "管理者で動かすこと");
         without_admin(|| {
-            assert!(crate::remove::Rules::load().is_some() && trash::is_same_user());
+            assert!(crate::remove::Rules::load().is_some(), "大事な場所が分かる");
+            assert!(trash::is_same_user(), "本人だと分かる");
             crate::remove::tests::clear_with_the_real_bin();
         })
         .unwrap();
-        assert!(std::fs::read(&secret).is_ok(), "終わったら元に戻る");
     }
 }
